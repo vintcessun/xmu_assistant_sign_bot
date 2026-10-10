@@ -1,10 +1,11 @@
 name: Build multi-platform releases
 
 on:
-    push:
-        branches: ["master", "main"]
-    pull_request:
-        branches: ["master", "main"]
+    # 仓库转为 private 后不再随 push / PR 自动编译，需要时在 Actions 页手动触发。
+    #push:
+    #    branches: ["master", "main"]
+    #pull_request:
+    #    branches: ["master", "main"]
     workflow_dispatch:
 
 jobs:
