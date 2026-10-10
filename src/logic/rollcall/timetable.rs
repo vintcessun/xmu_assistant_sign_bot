@@ -1,7 +1,6 @@
 use super::super::BuildHelp;
 use super::data::LOGIN_DATA;
 use super::data::TIMETABLE_DATA as DATA;
-use super::data::TIMETABLE_DATA_V4;
 use super::data::TIMETABLE_GROUP;
 use super::time::{TIME_SIGN_TASK, get_today_courses};
 use crate::logic::login::PWD_DATA;
@@ -114,49 +113,7 @@ pub async fn remove_sign_time(qq: i64) -> Result<()> {
     TIMETABLE_GROUP.remove(&qq)?;
     TIME_SIGN_TASK.force_update().await?;
     DATA.remove(&qq)?;
-    // v4 也删掉，否则下次启动迁移又把课表迁回来。
-    TIMETABLE_DATA_V4.remove(&qq)?;
     Ok(())
-}
-
-/// 启动时把 v4 里还没迁到 v5 的课表迁过去，校区按原有 35 个点投票。v4 原表不动。
-/// 必须在定时签到任务读课表之前调用。
-pub fn migrate_v4_to_v5() {
-    let (mut total, mut migrated, mut no_campus) = (0usize, 0usize, 0usize);
-    let mut failed = 0usize;
-    for entry in &*TIMETABLE_DATA_V4 {
-        total += 1;
-        let qq = *entry.key();
-        if DATA.get(&qq).is_some() {
-            continue;
-        }
-        let old = entry.value().as_ref().clone();
-        let (campus, votes) = old.vote_campus();
-        let courses = old.times.len();
-        let v5 = old.into_v5();
-        if let Err(e) = DATA.insert(qq, Arc::new(v5)) {
-            failed += 1;
-            warn!(qq, error = ?e, "课表 v4 -> v5 迁移写入失败");
-            continue;
-        }
-        migrated += 1;
-        if campus.is_none() {
-            no_campus += 1;
-        }
-        info!(qq, courses, campus = ?campus, votes_siming_xiangan_zhangzhou = ?votes, "课表 v4 -> v5 已迁移");
-    }
-    let not_migrated = (&*TIMETABLE_DATA_V4)
-        .into_iter()
-        .filter(|e| DATA.get(e.key()).is_none())
-        .count();
-    info!(
-        v4_total = total,
-        migrated,
-        no_campus,
-        failed,
-        not_migrated,
-        "课表 v4 -> v5 迁移完成（not_migrated 一直是 0 就可以删 legacy）"
-    );
 }
 
 /// 能拿到教务会话就用：现成的 CASTGC 还有效就直接用，否则有存账密的才重登。

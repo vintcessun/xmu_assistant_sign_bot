@@ -496,10 +496,6 @@ pub static LOCATIONS: LazyLock<LocationService> = LazyLock::new(|| {
     ])
 });
 
-/// 列表最前面这些是原有实测的点，后面的是 PR #6 加的。
-/// v4 及更早的课表都是只有这些点时存的，推断旧课表的校区只看它们。
-pub const LEGACY_LOCATION_COUNT: usize = 35;
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Region {
     XiangAn,
@@ -577,13 +573,8 @@ impl LocationService {
     }
 
     /// 同 [`Self::query`]，但知道校区时先在本校区里找（芙蓉、凌云、成智楼这类楼名几个校区都有），
-    /// 本校区对不上再退回全表。
-    ///
-    /// 原有 35 个点没有跨校区重名、坐标是实测的，对上了就直接用，旧课表的结果因此不会变。
+    /// 本校区对不上再退回全表。学生只在本校区上课，实测的点排在列表最前，本校区里仍先命中它们。
     pub fn query_in(&self, fullname: &str, campus: Option<&Region>) -> Option<Location> {
-        if let Some(loc) = self.query_legacy(fullname) {
-            return Some(loc);
-        }
         if let Some(campus) = campus
             && let Some(loc) = self
                 .locations
@@ -593,15 +584,6 @@ impl LocationService {
             return Some(loc.as_ref().clone());
         }
         self.query(fullname)
-    }
-
-    /// 只在原有的 [`LEGACY_LOCATION_COUNT`] 个点里找。
-    pub fn query_legacy(&self, fullname: &str) -> Option<Location> {
-        self.locations
-            .iter()
-            .take(LEGACY_LOCATION_COUNT)
-            .find(|loc| fullname.contains(loc.name))
-            .map(|loc| loc.as_ref().clone())
     }
 
     pub fn get(&self, id: usize) -> Option<Arc<Location>> {
@@ -657,25 +639,9 @@ mod tests {
     fn query_prefers_longer_names() {
         assert_eq!(LOCATIONS.query("翔安校区芙蓉10").unwrap().name, "芙蓉10");
         assert_eq!(LOCATIONS.query("翔安校区芙蓉1").unwrap().name, "芙蓉1");
-        // 原有的点排在最前，老课表解析出的位置不变。
+        // 实测的点排在最前。
         assert_eq!(LOCATIONS.query("学武楼C201").unwrap().name, "学武");
         assert_eq!(LOCATIONS.get(0).unwrap().name, "学武");
-    }
-
-    #[test]
-    fn legacy_block_is_the_original_35() {
-        let last = LOCATIONS.get(LEGACY_LOCATION_COUNT - 1).unwrap();
-        assert_eq!(last.name, "跃进楼");
-        // 原有 35 个点里没有跨校区重名，旧课表按它们投票推校区才可靠。
-        let legacy = &LOCATIONS.locations[..LEGACY_LOCATION_COUNT];
-        for (i, a) in legacy.iter().enumerate() {
-            for b in &legacy[i + 1..] {
-                assert_ne!(a.name, b.name);
-            }
-        }
-        // 新增的点不进 query_legacy。
-        assert!(LOCATIONS.query("翔安校区芙蓉10").is_some());
-        assert!(LOCATIONS.query_legacy("翔安校区芙蓉10").is_none());
     }
 
     #[test]
@@ -688,7 +654,15 @@ mod tests {
             .query_in("成智楼101", Some(&Region::XiangAn))
             .unwrap();
         assert_eq!(xiang_an.region, Region::XiangAn);
-        // 原有的点优先，和用户校区无关：旧课表的匹配结果不变。
+        // 本校区实测的点仍然先命中。
+        assert_eq!(
+            LOCATIONS
+                .query_in("学武楼C201", Some(&Region::XiangAn))
+                .unwrap()
+                .name,
+            "学武"
+        );
+        // 本校区对不上就退回全表。
         assert_eq!(
             LOCATIONS
                 .query_in("学武楼C201", Some(&Region::SiMing))
@@ -696,17 +670,6 @@ mod tests {
                 .name,
             "学武"
         );
-        // 旧课表里每个能对上原有点的教室名，换任何校区去查结果都一样。
-        for loc in &LOCATIONS.locations[..LEGACY_LOCATION_COUNT] {
-            let room = format!("{}101", loc.name);
-            for campus in [Region::SiMing, Region::XiangAn, Region::ZhangZhou] {
-                assert_eq!(
-                    LOCATIONS.query_in(&room, Some(&campus)),
-                    LOCATIONS.query_legacy(&room),
-                    "{room}"
-                );
-            }
-        }
     }
 
     #[test]

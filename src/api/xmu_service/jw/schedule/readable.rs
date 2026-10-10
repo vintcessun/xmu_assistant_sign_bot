@@ -400,7 +400,7 @@ impl CourseTime {
     }
 }
 
-/// 课表（v5，存在 `logic_command_sign_time_v5`）。比 v4 多了校区。
+/// 课表，存在 `logic_command_sign_time_v5`。
 ///
 /// 反序列化时按校区重新给每节课找一次坐标：[`LocationStore`] 只存教室名，
 /// 自己解码时不知道校区，跨校区同名的楼会对错。
@@ -510,49 +510,8 @@ pub fn vote_campus(regions: impl Iterator<Item = Region>) -> (Option<Region>, [u
     (Some(winner), counts)
 }
 
-/// v4 课表的存储结构，**只用于把 `logic_command_sign_time_v4` 里的存量数据读出来迁到 v5**。
-///
-/// bincode 不是自描述格式：给 [`ScheduleCourseTime`] 加了校区之后，旧行就解不出来了，
-/// 所以新数据写到 v5，旧表原样保留只读，启动时把还没迁的行迁过去。
-/// 等日志里「未迁移」一直是 0、确认没人停在 v4，**这个模块连同 v4 表一起删掉**。
-///
-/// 删除清单：
-/// - 本模块 `legacy` 和 `legacy_tests`
-/// - `logic::rollcall::data::TIMETABLE_DATA_V4`
-/// - `logic::rollcall::timetable` 里的 `migrate_v4_to_v5` 与 v4 的 `remove`
-pub mod legacy {
-    use super::*;
-    use crate::api::xmu_service::location::LOCATIONS;
-
-    #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-    pub struct ScheduleCourseTimeV4 {
-        pub times: Vec<CourseTime>,
-    }
-
-    impl ScheduleCourseTimeV4 {
-        /// v4 的课表都是只有原有 35 个点时存的，教室名当时对上的一定是这 35 个之一，
-        /// 所以只拿这 35 个点反查校区再投票（新加的点不参与，免得改变旧数据的含义）。
-        pub fn vote_campus(&self) -> (Option<Region>, [usize; 3]) {
-            vote_campus(self.times.iter().filter_map(|t| {
-                t.location
-                    .location_str
-                    .as_deref()
-                    .and_then(|name| LOCATIONS.query_legacy(name))
-                    .map(|loc| loc.region)
-            }))
-        }
-
-        /// 迁到 v5：课程原样保留，补上投票得出的校区。
-        pub fn into_v5(self) -> ScheduleCourseTime {
-            let (campus, _) = self.vote_campus();
-            ScheduleCourseTime::with_campus(self.times, campus, false)
-        }
-    }
-}
-
 #[cfg(test)]
-mod legacy_tests {
-    use super::legacy::*;
+mod campus_tests {
     use super::*;
 
     const CFG: bincode::config::Configuration<
@@ -575,64 +534,23 @@ mod legacy_tests {
         }
     }
 
-    /// v4 存量数据必须还能原样读出来、迁到 v5 不丢课。
+    /// 写进去再读出来要一样（含校区）。
     #[test]
-    fn v4_rows_decode_and_migrate() {
-        let old = ScheduleCourseTimeV4 {
-            times: vec![
-                course("复变函数", Some("学武楼C201")),
-                course("数据结构", Some("黄朝阳楼105")),
-                course("体育", None),
-            ],
-        };
-        let bytes = bincode::serde::encode_to_vec(&old, CFG).unwrap();
-        let (decoded, _): (ScheduleCourseTimeV4, usize) =
-            bincode::serde::decode_from_slice(&bytes, CFG).unwrap();
-        assert_eq!(decoded, old);
-
-        let v5 = decoded.into_v5();
-        assert_eq!(v5.campus, Some(Region::XiangAn));
-        assert!(!v5.campus_from_jw);
-        assert_eq!(v5.times.len(), 3);
-        assert_eq!(v5.times[0].name, "复变函数");
-        assert_eq!(v5.times[0].class_code, "B1");
-        assert_eq!(
-            v5.times[0].location.location_str.as_deref(),
-            Some("学武楼C201")
-        );
-        assert_eq!(v5.times[0].location.pos.as_ref().unwrap().name, "学武");
-        assert_eq!(v5.times[2].location.location_str, None);
-    }
-
-    /// v5 写进去再读出来要一样（含校区）。
-    #[test]
-    fn v5_round_trip() {
-        let v5 = ScheduleCourseTime::with_campus(
+    fn round_trip_keeps_campus() {
+        let course_time = ScheduleCourseTime::with_campus(
             vec![course("马原", Some("成智楼101"))],
             Some(Region::SiMing),
             true,
         );
-        let bytes = bincode::serde::encode_to_vec(&v5, CFG).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&course_time, CFG).unwrap();
         let (decoded, _): (ScheduleCourseTime, usize) =
             bincode::serde::decode_from_slice(&bytes, CFG).unwrap();
-        assert_eq!(decoded, v5);
+        assert_eq!(decoded, course_time);
         // 解码时按校区重算坐标：思明的成智楼，不是翔安的。
         assert_eq!(
             decoded.times[0].location.pos.as_ref().unwrap().region,
             Region::SiMing
         );
-    }
-
-    /// 新结构体解不了 v4 字节——这正是必须分表的原因。
-    #[test]
-    fn v5_cannot_decode_v4_bytes() {
-        let old = ScheduleCourseTimeV4 {
-            times: vec![course("线性代数", Some("学武楼C201"))],
-        };
-        let bytes = bincode::serde::encode_to_vec(&old, CFG).unwrap();
-        let res: Result<(ScheduleCourseTime, usize), _> =
-            bincode::serde::decode_from_slice(&bytes, CFG);
-        assert!(res.is_err());
     }
 
     #[test]
@@ -644,20 +562,6 @@ mod legacy_tests {
         );
         assert_eq!(vote_campus([XiangAn, SiMing].into_iter()).0, None);
         assert_eq!(vote_campus(std::iter::empty()).0, None);
-    }
-
-    /// 只看原有 35 个点：思明的课排在海韵，投出来是思明。
-    #[test]
-    fn v4_vote_uses_legacy_points_only() {
-        let old = ScheduleCourseTimeV4 {
-            times: vec![
-                course("a", Some("海韵教学楼101")),
-                course("b", Some("庄汉水楼201")),
-                // 新加的点（芙蓉10）不参与投票
-                course("c", Some("芙蓉10")),
-            ],
-        };
-        assert_eq!(old.vote_campus(), (Some(Region::SiMing), [2, 0, 0]));
     }
 }
 
