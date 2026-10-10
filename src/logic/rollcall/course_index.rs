@@ -341,6 +341,7 @@ pub fn spawn_background_tasks() {
     super::timetable::prune_empty_timetables();
     LazyLock::force(&super::time_sign::TIME_SIGN_TASK_RUNNER);
     LazyLock::force(&COURSE_INDEX_TASK);
+    super::jpush_watch::spawn_jpush_watch();
     info!("已在启动时触发定时签到与选课索引后台任务");
 }
 

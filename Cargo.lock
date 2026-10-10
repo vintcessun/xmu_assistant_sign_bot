@@ -6373,6 +6373,7 @@ dependencies = [
  "libmimalloc-sys",
  "llm_xml_caster",
  "lunar_rust",
+ "md-5",
  "memchr",
  "mimalloc",
  "mime_guess",

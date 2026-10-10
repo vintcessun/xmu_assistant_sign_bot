@@ -3,6 +3,7 @@ mod auto_sign;
 mod auto_sign_data;
 mod auto_sign_request;
 mod course_index;
+mod jpush_watch;
 mod data;
 mod location_utils;
 mod push_sign;

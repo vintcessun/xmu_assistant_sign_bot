@@ -105,6 +105,8 @@ bincode = { version = "2.0.0", features = ["serde"] }
 # SecureLink SSO 的 sheeta 加密/签名（AES-128-CBC 包体 + RSA 包密钥 + SHA1 签名）。
 rsa = "0.9"
 sha1 = "0.10"
+# JPush 长连接（JCore 协议）的包体密钥派生。
+md-5 = "0.10"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 # rsa 0.9 需要 rand_core 0.6 的 RNG，与本项目 rand 0.10 不兼容，

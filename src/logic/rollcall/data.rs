@@ -1,4 +1,5 @@
 use crate::api::{
+    jpush::client::Credentials as JPushCredentials,
     storage::HotTable,
     xmu_service::jw::{LocationStore, ScheduleCourseTime},
 };
@@ -16,6 +17,10 @@ pub use super::super::login::LOGIN_DATA;
 
 pub static SIGN_NUMBER_DATA: LazyLock<HotTable<i64, SmolStr>> =
     LazyLock::new(|| HotTable::new("logic_command_sign_number"));
+
+/// JPush 试验：每门课一台设备的注册凭证，course_id -> 凭证。
+pub static JPUSH_CREDENTIALS: LazyLock<HotTable<i64, JPushCredentials>> =
+    LazyLock::new(|| HotTable::new("logic_jpush_course_credentials_v1"));
 
 pub static SIGN_LOCATION_DATA: LazyLock<HotTable<i64, LocationStore>> =
     LazyLock::new(|| HotTable::new("logic_command_sign_location"));

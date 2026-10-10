@@ -397,6 +397,7 @@ impl Gathered {
             }
 
             for rollcall in rollcalls {
+                super::jpush_watch::note_polled(rollcall.course_id, rollcall.rollcall_id);
                 // 二维码签到没法自动完成（要现场的码），改动前这条路径也只会产出被过滤掉的
                 // qr_pending。跳过它可以省掉一次进度查询和一整轮无效派发。
                 // 自主点名也是两个标志都为 false，但它能直接应答，要留下。
