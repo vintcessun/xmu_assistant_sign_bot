@@ -3,7 +3,10 @@ use crate::{
         network::SessionClient,
         xmu_service::{
             jw::LocationStore,
-            lnt::{StudentRollcalls, rollcalls::RollcallStatus, student_rollcalls::Status},
+            lnt::{
+                StudentRollcalls, TimetableRollcalls, rollcalls::RollcallStatus,
+                student_rollcalls::Status,
+            },
             location::LOCATIONS,
         },
     },
@@ -32,13 +35,52 @@ pub struct RadarSign {
 pub struct SignData;
 
 impl SignData {
-    pub async fn number(client: &SessionClient, activity_id: i64) -> Result<Arc<SmolStr>> {
+    pub async fn number(
+        client: &SessionClient,
+        course_id: i64,
+        activity_id: i64,
+    ) -> Result<Arc<SmolStr>> {
         if let Some(number) = SIGN_NUMBER_DATA.get(&activity_id) {
             return Ok(number.clone());
         }
-        let rollcall_data = StudentRollcalls::get_from_client(client, activity_id).await?;
 
-        let number_data = rollcall_data.number_code.ok_or(anyhow!("无法获取签到码"))?;
+        // student_rollcalls 已不再带 number_code，改从 timetable_rollcalls 按日期查。
+        // 不确定 rollcall_date 按 UTC 还是北京时间算，两天都查。
+        let utc_today = chrono::Utc::now().date_naive();
+        let cst_today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
+        let mut dates = vec![utc_today];
+        if cst_today != utc_today {
+            dates.push(cst_today);
+        }
+
+        let mut number_code = None;
+        for date in dates {
+            let date = date.format("%Y-%m-%d").to_string();
+            match TimetableRollcalls::get_from_client(client, course_id, &date).await {
+                Ok(data) => {
+                    number_code = data
+                        .rollcalls
+                        .into_iter()
+                        .find(|r| r.id == activity_id)
+                        .and_then(|r| r.number_code);
+                    if number_code.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!(course_id, activity_id, date, error = ?e, "timetable_rollcalls 查询失败")
+                }
+            }
+        }
+
+        // 兜底：旧接口要是哪天又返回了签到码也能用上。
+        if number_code.is_none() {
+            number_code = StudentRollcalls::get_from_client(client, activity_id)
+                .await?
+                .number_code;
+        }
+
+        let number_data = number_code.ok_or(anyhow!("无法获取签到码"))?;
         let number_data = Arc::new(SmolStr::new(number_data));
         SIGN_NUMBER_DATA.insert(activity_id, number_data.clone())?;
         Ok(number_data)

@@ -59,7 +59,7 @@ pub async fn sign_request_inner(client: &SessionClient) -> Result<Vec<SignRespon
         let (sign_num, student_num) = get_on_call_total_num(client, activity_id).await?;
 
         if is_number {
-            let number_code = SignData::number(client, activity_id).await?;
+            let number_code = SignData::number(client, course_id, activity_id).await?;
 
             ret.push(
                 SignResponse::create(

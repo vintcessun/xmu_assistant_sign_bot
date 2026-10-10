@@ -50,7 +50,7 @@ impl AutoSignRequest {
     }
 
     pub async fn number(&self, activity_id: i64) -> Result<AutoSignResponse> {
-        let number = SignData::number(&self.client, activity_id).await?;
+        let number = SignData::number(&self.client, self.course_id, activity_id).await?;
         let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
         let user_info = Profile::get(&self.session).await?;
 
