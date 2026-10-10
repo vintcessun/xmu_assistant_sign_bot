@@ -1,3 +1,4 @@
+mod campus;
 mod jdfpm;
 mod schedule;
 mod userinfo;
@@ -5,6 +6,7 @@ mod zzy;
 
 use std::sync::LazyLock;
 
+pub use campus::*;
 pub use jdfpm::*;
 pub use schedule::*;
 pub use userinfo::*;

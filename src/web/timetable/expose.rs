@@ -148,7 +148,11 @@ async fn task_save_handler(
         }
     }
 
-    match update_sign_time(task_data.qq, ScheduleCourseTime { times }).await {
+    // 网页编辑不改校区，沿用编辑前的。
+    let old = &task_data.course_time;
+    let course_time =
+        ScheduleCourseTime::with_campus(times, old.campus.clone(), old.campus_from_jw);
+    match update_sign_time(task_data.qq, course_time).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -1,6 +1,6 @@
 use crate::api::xmu_service::{
     jw::{Schedule, ScheduleResponse, ScheduleTime, ScheduleTimeResponse},
-    location::{LOCATIONS, Location},
+    location::{LOCATIONS, Location, Region},
 };
 use anyhow::{Result, anyhow};
 use chrono::Timelike;
@@ -267,6 +267,16 @@ impl From<Option<String>> for LocationStore {
     }
 }
 
+impl LocationStore {
+    /// 按教室名找坐标，知道校区时优先本校区（跨校区同名的楼才不会对错）。
+    pub fn resolve(location_str: Option<String>, campus: Option<&Region>) -> Self {
+        let pos = location_str
+            .as_ref()
+            .and_then(|name| LOCATIONS.query_in(name, campus));
+        Self { pos, location_str }
+    }
+}
+
 impl From<&Location> for LocationStore {
     fn from(loc: &Location) -> Self {
         Self {
@@ -363,7 +373,7 @@ fn parse_weeks(src: &str) -> BitField32 {
 }
 
 impl CourseTime {
-    pub fn new(data: ScheduleResponse) -> Result<Self> {
+    pub fn new(data: ScheduleResponse, campus: Option<&Region>) -> Result<Self> {
         let start = ClockTime::from_military(data.kssj)
             .ok_or(anyhow!("开始时间(kssj)解析错误; 原始结构体: {:?}", data))?;
         let end = ClockTime::from_military(data.jssj)
@@ -371,7 +381,7 @@ impl CourseTime {
         let location_str = data.jasmc.as_ref();
         if let Some(location_str) = location_str {
             LOCATIONS
-                .query(location_str)
+                .query_in(location_str, campus)
                 .ok_or(anyhow!("地点(jasmc)解析错误; 原始结构体: {:?}", data))?;
         };
         let day = Weekday::from_i64(data.xq)
@@ -380,7 +390,7 @@ impl CourseTime {
         Ok(Self {
             name: data.kcmc,
             class_code: data.bjdm,
-            location: Arc::new(LocationStore::from(location_str.cloned())),
+            location: Arc::new(LocationStore::resolve(location_str.cloned(), campus)),
             start,
             end,
             time_bitmap,
@@ -390,18 +400,74 @@ impl CourseTime {
     }
 }
 
+/// 课表（v5，存在 `logic_command_sign_time_v5`）。比 v4 多了校区。
+///
+/// 反序列化时按校区重新给每节课找一次坐标：[`LocationStore`] 只存教室名，
+/// 自己解码时不知道校区，跨校区同名的楼会对错。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(from = "ScheduleCourseTimeRaw")]
 pub struct ScheduleCourseTime {
     pub times: Vec<CourseTime>,
+    /// 用户所在校区。来自教务学籍；拿不到时由课表里教室所在的校区投票得出。
+    pub campus: Option<Region>,
+    /// `campus` 是不是教务给的（不是投票推的）。
+    pub campus_from_jw: bool,
+}
+
+/// 和 [`ScheduleCourseTime`] 字段一一对应，只用来解码，解完再按校区重算坐标。
+#[derive(Deserialize)]
+struct ScheduleCourseTimeRaw {
+    times: Vec<CourseTime>,
+    campus: Option<Region>,
+    campus_from_jw: bool,
+}
+
+impl From<ScheduleCourseTimeRaw> for ScheduleCourseTime {
+    fn from(raw: ScheduleCourseTimeRaw) -> Self {
+        Self::with_campus(raw.times, raw.campus, raw.campus_from_jw)
+    }
 }
 
 impl ScheduleCourseTime {
-    pub fn new(data: Schedule) -> Result<Self> {
+    /// 教务拿不到校区（`campus` 为 `None`）时，用课表里教室所在的校区投票补上。
+    pub fn new(data: Schedule, campus: Option<Region>) -> Result<Self> {
+        let campus_from_jw = campus.is_some();
         let mut times = Vec::with_capacity(data.pkjgList.len());
         for item in data.pkjgList {
-            times.push(CourseTime::new(item)?);
+            times.push(CourseTime::new(item, campus.as_ref())?);
         }
-        Ok(Self { times })
+        let campus = campus.or_else(|| {
+            vote_campus(
+                times
+                    .iter()
+                    .filter_map(|t| t.location.pos.as_ref().map(|p| p.region.clone())),
+            )
+            .0
+        });
+        Ok(Self::with_campus(times, campus, campus_from_jw))
+    }
+
+    /// 换校区后按新校区重算每节课的坐标。
+    pub fn with_campus(
+        times: Vec<CourseTime>,
+        campus: Option<Region>,
+        campus_from_jw: bool,
+    ) -> Self {
+        let times = times
+            .into_iter()
+            .map(|mut t| {
+                t.location = Arc::new(LocationStore::resolve(
+                    t.location.location_str.clone(),
+                    campus.as_ref(),
+                ));
+                t
+            })
+            .collect();
+        Self {
+            times,
+            campus,
+            campus_from_jw,
+        }
     }
 
     #[cfg(test)]
@@ -409,15 +475,189 @@ impl ScheduleCourseTime {
         let mut errors = Vec::with_capacity(data.pkjgList.len());
         let mut times = Vec::with_capacity(data.pkjgList.len());
         for item in data.pkjgList {
-            match CourseTime::new(item) {
+            match CourseTime::new(item, None) {
                 Ok(course) => times.push(course),
                 Err(e) => errors.push(e),
             }
         }
         Partial {
-            value: Self { times },
+            value: Self::with_campus(times, None, false),
             errors,
         }
+    }
+}
+
+/// 校区投票：少数服从多数，平票或一票都没有就是 `None`。
+/// 返回值第二项是 [思明, 翔安, 漳州] 各自的票数，用于日志核对。
+pub fn vote_campus(regions: impl Iterator<Item = Region>) -> (Option<Region>, [usize; 3]) {
+    let mut counts = [0usize; 3];
+    for region in regions {
+        counts[match region {
+            Region::SiMing => 0,
+            Region::XiangAn => 1,
+            Region::ZhangZhou => 2,
+        }] += 1;
+    }
+    let max = *counts.iter().max().unwrap_or(&0);
+    if max == 0 || counts.iter().filter(|&&c| c == max).count() > 1 {
+        return (None, counts);
+    }
+    let winner = match counts.iter().position(|&c| c == max) {
+        Some(0) => Region::SiMing,
+        Some(1) => Region::XiangAn,
+        _ => Region::ZhangZhou,
+    };
+    (Some(winner), counts)
+}
+
+/// v4 课表的存储结构，**只用于把 `logic_command_sign_time_v4` 里的存量数据读出来迁到 v5**。
+///
+/// bincode 不是自描述格式：给 [`ScheduleCourseTime`] 加了校区之后，旧行就解不出来了，
+/// 所以新数据写到 v5，旧表原样保留只读，启动时把还没迁的行迁过去。
+/// 等日志里「未迁移」一直是 0、确认没人停在 v4，**这个模块连同 v4 表一起删掉**。
+///
+/// 删除清单：
+/// - 本模块 `legacy` 和 `legacy_tests`
+/// - `logic::rollcall::data::TIMETABLE_DATA_V4`
+/// - `logic::rollcall::timetable` 里的 `migrate_v4_to_v5` 与 v4 的 `remove`
+pub mod legacy {
+    use super::*;
+    use crate::api::xmu_service::location::LOCATIONS;
+
+    #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+    pub struct ScheduleCourseTimeV4 {
+        pub times: Vec<CourseTime>,
+    }
+
+    impl ScheduleCourseTimeV4 {
+        /// v4 的课表都是只有原有 35 个点时存的，教室名当时对上的一定是这 35 个之一，
+        /// 所以只拿这 35 个点反查校区再投票（新加的点不参与，免得改变旧数据的含义）。
+        pub fn vote_campus(&self) -> (Option<Region>, [usize; 3]) {
+            vote_campus(self.times.iter().filter_map(|t| {
+                t.location
+                    .location_str
+                    .as_deref()
+                    .and_then(|name| LOCATIONS.query_legacy(name))
+                    .map(|loc| loc.region)
+            }))
+        }
+
+        /// 迁到 v5：课程原样保留，补上投票得出的校区。
+        pub fn into_v5(self) -> ScheduleCourseTime {
+            let (campus, _) = self.vote_campus();
+            ScheduleCourseTime::with_campus(self.times, campus, false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::legacy::*;
+    use super::*;
+
+    const CFG: bincode::config::Configuration<
+        bincode::config::LittleEndian,
+        bincode::config::Fixint,
+    > = bincode::config::standard().with_fixed_int_encoding();
+
+    fn course(name: &str, room: Option<&str>) -> CourseTime {
+        let start = ClockTime::new(14, 30);
+        let end = ClockTime::new(16, 10);
+        CourseTime {
+            name: name.into(),
+            class_code: "B1".into(),
+            location: Arc::new(LocationStore::from(room.map(str::to_string))),
+            start,
+            end,
+            time_bitmap: TimeBitMap::from_range(start, end),
+            week_mask: BitField32::new(0b1111),
+            day: Weekday::Wednesday,
+        }
+    }
+
+    /// v4 存量数据必须还能原样读出来、迁到 v5 不丢课。
+    #[test]
+    fn v4_rows_decode_and_migrate() {
+        let old = ScheduleCourseTimeV4 {
+            times: vec![
+                course("复变函数", Some("学武楼C201")),
+                course("数据结构", Some("黄朝阳楼105")),
+                course("体育", None),
+            ],
+        };
+        let bytes = bincode::serde::encode_to_vec(&old, CFG).unwrap();
+        let (decoded, _): (ScheduleCourseTimeV4, usize) =
+            bincode::serde::decode_from_slice(&bytes, CFG).unwrap();
+        assert_eq!(decoded, old);
+
+        let v5 = decoded.into_v5();
+        assert_eq!(v5.campus, Some(Region::XiangAn));
+        assert!(!v5.campus_from_jw);
+        assert_eq!(v5.times.len(), 3);
+        assert_eq!(v5.times[0].name, "复变函数");
+        assert_eq!(v5.times[0].class_code, "B1");
+        assert_eq!(
+            v5.times[0].location.location_str.as_deref(),
+            Some("学武楼C201")
+        );
+        assert_eq!(v5.times[0].location.pos.as_ref().unwrap().name, "学武");
+        assert_eq!(v5.times[2].location.location_str, None);
+    }
+
+    /// v5 写进去再读出来要一样（含校区）。
+    #[test]
+    fn v5_round_trip() {
+        let v5 = ScheduleCourseTime::with_campus(
+            vec![course("马原", Some("成智楼101"))],
+            Some(Region::SiMing),
+            true,
+        );
+        let bytes = bincode::serde::encode_to_vec(&v5, CFG).unwrap();
+        let (decoded, _): (ScheduleCourseTime, usize) =
+            bincode::serde::decode_from_slice(&bytes, CFG).unwrap();
+        assert_eq!(decoded, v5);
+        // 解码时按校区重算坐标：思明的成智楼，不是翔安的。
+        assert_eq!(
+            decoded.times[0].location.pos.as_ref().unwrap().region,
+            Region::SiMing
+        );
+    }
+
+    /// 新结构体解不了 v4 字节——这正是必须分表的原因。
+    #[test]
+    fn v5_cannot_decode_v4_bytes() {
+        let old = ScheduleCourseTimeV4 {
+            times: vec![course("线性代数", Some("学武楼C201"))],
+        };
+        let bytes = bincode::serde::encode_to_vec(&old, CFG).unwrap();
+        let res: Result<(ScheduleCourseTime, usize), _> =
+            bincode::serde::decode_from_slice(&bytes, CFG);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn vote_majority_tie_and_empty() {
+        use Region::*;
+        assert_eq!(
+            vote_campus([XiangAn, XiangAn, SiMing].into_iter()),
+            (Some(XiangAn), [1, 2, 0])
+        );
+        assert_eq!(vote_campus([XiangAn, SiMing].into_iter()).0, None);
+        assert_eq!(vote_campus(std::iter::empty()).0, None);
+    }
+
+    /// 只看原有 35 个点：思明的课排在海韵，投出来是思明。
+    #[test]
+    fn v4_vote_uses_legacy_points_only() {
+        let old = ScheduleCourseTimeV4 {
+            times: vec![
+                course("a", Some("海韵教学楼101")),
+                course("b", Some("庄汉水楼201")),
+                // 新加的点（芙蓉10）不参与投票
+                course("c", Some("芙蓉10")),
+            ],
+        };
+        assert_eq!(old.vote_campus(), (Some(Region::SiMing), [2, 0, 0]));
     }
 }
 
@@ -431,7 +671,7 @@ impl ScheduleTable {
     pub fn new(time_data: ScheduleTime, course_data: Schedule) -> Result<Self> {
         Ok(Self {
             shape: ScheduleTimeShape::new(time_data)?,
-            course: ScheduleCourseTime::new(course_data)?,
+            course: ScheduleCourseTime::new(course_data, None)?,
         })
     }
 }
@@ -499,7 +739,7 @@ mod tests {
             .await
             .unwrap();
 
-        let data = ScheduleCourseTime::new(schedule).unwrap();
+        let data = ScheduleCourseTime::new(schedule, None).unwrap();
         println!("ScheduleCourseTime created successfully: {:?}", data);
 
         let json_str = serde_json::to_string(&data).unwrap();
