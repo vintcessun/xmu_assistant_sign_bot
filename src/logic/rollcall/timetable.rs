@@ -3,21 +3,16 @@ use super::data::LOGIN_DATA;
 use super::data::TIMETABLE_DATA as DATA;
 use super::data::TIMETABLE_GROUP;
 use super::time::{TIME_SIGN_TASK, get_today_courses};
-use crate::logic::login::PWD_DATA;
-use crate::logic::login::process::{process_login_castgc, try_pwd_login};
+use crate::logic::login::process::process_login_castgc;
 use crate::{
     abi::{logic_import::*, message::from_str},
-    api::{
-        network::SessionClient,
-        xmu_service::{
-            jw::{ClockTime, ScheduleCourseTime, StudentCampus, UserInfo, get_castgc_client},
-            llm::choose_timetable::ChooseTimetable,
-        },
+    api::xmu_service::{
+        jw::{ClockTime, ScheduleCourseTime, StudentCampus},
+        llm::choose_timetable::ChooseTimetable,
     },
 };
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::{info, warn};
 
 #[handler(msg_type=Message,command="signtime",echo_cmd=true,
@@ -116,76 +111,21 @@ pub async fn remove_sign_time(qq: i64) -> Result<()> {
     Ok(())
 }
 
-/// 能拿到教务会话就用：现成的 CASTGC 还有效就直接用，否则有存账密的才重登。
-/// 不扫码、不打扰没存账密的人。
-async fn jw_client_for(qq: i64) -> Option<SessionClient> {
-    if let Some(login) = LOGIN_DATA.get(&qq)
-        && UserInfo::get(&login.castgc).await.is_ok()
-    {
-        return Some(get_castgc_client(&login.castgc));
-    }
-    PWD_DATA.get(&qq)?;
-    let client = SessionClient::new();
-    match try_pwd_login(&client, qq).await {
-        Ok(_) => Some(client),
-        Err(e) => {
-            warn!(qq, error = ?e, "校区核对：账密登录失败");
-            None
+/// 启动时清掉一节课都没有的课表：没有课可盯，留着只会占着定时签到。
+/// 必须在定时签到任务读课表之前调用。
+pub fn prune_empty_timetables() {
+    let empty: Vec<i64> = (&*DATA)
+        .into_iter()
+        .filter(|e| e.value().times.is_empty())
+        .map(|e| *e.key())
+        .collect();
+    for qq in empty {
+        let removed = TIMETABLE_GROUP.remove(&qq).and_then(|_| DATA.remove(&qq));
+        match removed {
+            Ok(()) => info!(qq, "课表里一节课都没有，已删除"),
+            Err(e) => warn!(qq, error = ?e, "删除空课表失败"),
         }
     }
-}
-
-/// 后台逐个用教务的校区核对 v5 课表里投票得出的校区，并改成教务给的值。
-/// 只处理还不是教务来源的，所以重启多次也只会对每人查一次。
-pub async fn backfill_campus_from_jw() {
-    let (mut checked, mut same, mut differ, mut vote_none) = (0usize, 0usize, 0usize, 0usize);
-    let (mut no_session, mut failed) = (0usize, 0usize);
-    for qq in all_timetable_users() {
-        let Some(data) = DATA.get(&qq) else { continue };
-        if data.campus_from_jw {
-            continue;
-        }
-        let Some(client) = jw_client_for(qq).await else {
-            no_session += 1;
-            continue;
-        };
-        match StudentCampus::get_from_client(&client).await {
-            Ok(Some(jw)) => {
-                checked += 1;
-                match &data.campus {
-                    Some(voted) if *voted == jw => same += 1,
-                    Some(voted) => {
-                        differ += 1;
-                        warn!(qq, voted = ?voted, jw = ?jw, "校区核对：投票结果和教务不一致，以教务为准");
-                    }
-                    None => vote_none += 1,
-                }
-                let fixed =
-                    ScheduleCourseTime::with_campus(data.times.clone(), Some(jw.clone()), true);
-                if let Err(e) = DATA.insert(qq, Arc::new(fixed)) {
-                    warn!(qq, error = ?e, "校区核对：写回失败");
-                } else {
-                    info!(qq, campus = ?jw, voted = ?data.campus, "校区核对：已更新为教务校区");
-                }
-            }
-            Ok(None) => {
-                failed += 1;
-                warn!(qq, "校区核对：教务没返回校区代码");
-            }
-            Err(e) => {
-                failed += 1;
-                warn!(qq, error = ?e, "校区核对：教务查询失败");
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    if let Err(e) = TIME_SIGN_TASK.force_update().await {
-        warn!(error = ?e, "校区核对后刷新定时签到失败");
-    }
-    info!(
-        checked,
-        same, differ, vote_none, no_session, failed, "校区核对完成"
-    );
 }
 
 pub fn query_sign_time(qq: i64) -> Option<Arc<ScheduleCourseTime>> {

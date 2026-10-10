@@ -338,8 +338,8 @@ pub fn spawn_remove(qq: i64) {
 /// 替代原先“收到消息才懒触发”的方式。`LazyLock::force` 会触发 `TaskRunner::new`，
 /// 后者立即 spawn 其后台维护循环。
 pub fn spawn_background_tasks() {
+    super::timetable::prune_empty_timetables();
     LazyLock::force(&super::time_sign::TIME_SIGN_TASK_RUNNER);
-    tokio::spawn(super::timetable::backfill_campus_from_jw());
     LazyLock::force(&COURSE_INDEX_TASK);
     info!("已在启动时触发定时签到与选课索引后台任务");
 }
