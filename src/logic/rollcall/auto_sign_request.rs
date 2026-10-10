@@ -98,6 +98,35 @@ impl AutoSignRequest {
 }
 
 impl AutoSignRequest {
+    /// 自主点名（issue #30）：应答载荷只有设备 ID，不需要签到码或位置。
+    pub async fn self_registration(&self, activity_id: i64) -> Result<AutoSignResponse> {
+        let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
+
+        let res = self
+            .client
+            .put_json(
+                format!(
+                    "https://lnt.xmu.edu.cn/api/rollcall/{activity_id}/answer_self_registration_rollcall"
+                ),
+                &json!({"deviceId": self.device_id}),
+            )
+            .await?;
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            bail!("自主点名应答失败: HTTP {status} {body}");
+        }
+
+        let second_check = self.check_signed_state(activity_id).await.ok();
+
+        Ok(AutoSignResponse::self_registration_success(
+            course_info.name.clone(),
+            second_check,
+        ))
+    }
+}
+
+impl AutoSignRequest {
     pub async fn qr(&self, activity_id: i64, qrcode: &str) -> Result<AutoSignResponse> {
         let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
         let user_info = Profile::get(&self.session).await?;

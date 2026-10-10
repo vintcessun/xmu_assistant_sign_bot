@@ -184,6 +184,9 @@ pub mod sign_response {
 
     #[derive(Serialize, Deserialize, Debug)]
     pub struct QRSign {}
+
+    #[derive(Serialize, Deserialize, Debug)]
+    pub struct SelfRegistrationSign {}
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -193,6 +196,7 @@ pub enum SignEnumResponse {
     Radar(sign_response::RadarSign),
     Number(sign_response::NumberSign),
     Qr(sign_response::QRSign),
+    SelfRegistration(sign_response::SelfRegistrationSign),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -223,6 +227,13 @@ impl SignResponseBuilder {
     pub fn number(self, number_code: Arc<SmolStr>) -> SignResponse {
         SignResponse {
             extra: SignEnumResponse::Number(sign_response::NumberSign { number_code }),
+            builder: self,
+        }
+    }
+
+    pub fn self_registration(self) -> SignResponse {
+        SignResponse {
+            extra: SignEnumResponse::SelfRegistration(sign_response::SelfRegistrationSign {}),
             builder: self,
         }
     }
@@ -290,6 +301,7 @@ impl Display for SignResponse {
                 )
             }
             SignEnumResponse::Qr(_) => writeln!(f, "签到类型: 二维码签到"),
+            SignEnumResponse::SelfRegistration(_) => writeln!(f, "签到类型: 自主点名"),
         }?;
         let course_title = &self.builder.course_title;
         let course_code = &self.builder.course_code;

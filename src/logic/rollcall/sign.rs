@@ -46,6 +46,7 @@ pub async fn sign_request_inner(client: &SessionClient) -> Result<Vec<SignRespon
         let status = per_course.status;
         let is_number = per_course.is_number;
         let is_radar = per_course.is_radar;
+        let is_self_registration = per_course.is_self_registration();
         let course_title = per_course.course_title;
 
         let course_info = CourseData::get_from_client(client, course_id).await?;
@@ -58,7 +59,20 @@ pub async fn sign_request_inner(client: &SessionClient) -> Result<Vec<SignRespon
 
         let (sign_num, student_num) = get_on_call_total_num(client, activity_id).await?;
 
-        if is_number {
+        if is_self_registration {
+            ret.push(
+                SignResponse::create(
+                    course_title,
+                    course_code,
+                    activity_id,
+                    instructors,
+                    sign_num,
+                    student_num,
+                    status,
+                )
+                .self_registration(),
+            );
+        } else if is_number {
             let number_code = SignData::number(client, course_id, activity_id).await?;
 
             ret.push(

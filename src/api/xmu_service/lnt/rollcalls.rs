@@ -27,7 +27,16 @@ pub struct Rollcall {
     //pub source: Option<Value>,
     //pub student_rollcall_id: Option<Value>,
     //pub title: Option<Value>,
-    //pub r#type: Option<Value>,
+    /// 雷达签到是 `another`，自主点名是 `self_registration`（此时 is_number / is_radar 都是 false）。
+    #[serde(default)]
+    pub r#type: Option<String>,
+}
+
+impl Rollcall {
+    /// 自主点名：学生自己点「签到」即可，应答只带设备 ID。
+    pub fn is_self_registration(&self) -> bool {
+        self.r#type.as_deref() == Some("self_registration")
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
@@ -73,8 +82,8 @@ pub struct Rollcalls;
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use crate::api::xmu_service::login::castgc_get_session;
+    use crate::api::xmu_service::testenv;
 
     use super::*;
     use anyhow::Result;
@@ -95,6 +104,24 @@ mod tests {
         let data = r#"{"rollcalls":[{"avatar_big_url":"","class_name":"","course_id":102245,"course_title":"\u667a\u80fd\u4fe1\u606f\u68c0\u7d22","created_by":62032,"created_by_name":"\u6797\u8fbe\u771f","department_name":"\u4fe1\u606f\u5b66\u9662","grade_name":"","group_set_id":0,"is_expired":false,"is_number":false,"is_radar":true,"published_at":null,"rollcall_id":407067,"rollcall_status":"in_progress","rollcall_time":"2026-07-10T06:25:12Z","scored":true,"source":"radar","status":"on_call_fine","student_rollcall_id":0,"title":"2026.07.10 14:25","type":"another"}]}"#;
         let data: RollcallsResponse = serde_json::from_str(data)?;
         println!("Rollcalls: {:?}", data);
+        Ok(())
+    }
+
+    #[test]
+    fn self_registration_is_recognized() -> Result<()> {
+        // issue #30 给出的自主点名样例（只保留用得到的字段），外加雷达和不带 type 的旧格式。
+        let data = r#"{"rollcalls":[
+            {"course_id":1,"course_title":"课","is_number":false,"is_radar":false,"rollcall_id":2,"status":"absent","source":"manual","type":"self_registration"},
+            {"course_id":1,"course_title":"课","is_number":false,"is_radar":true,"rollcall_id":3,"status":"absent","source":"radar","type":"another"},
+            {"course_id":1,"course_title":"课","is_number":false,"is_radar":false,"rollcall_id":4,"status":"absent"}
+        ]}"#;
+        let data: RollcallsResponse = serde_json::from_str(data)?;
+        let kinds: Vec<bool> = data
+            .rollcalls
+            .iter()
+            .map(Rollcall::is_self_registration)
+            .collect();
+        assert_eq!(kinds, [true, false, false]);
         Ok(())
     }
 }

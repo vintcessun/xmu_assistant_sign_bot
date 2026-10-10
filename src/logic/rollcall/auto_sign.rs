@@ -54,7 +54,24 @@ pub async fn auto_sign_request_inner(
     for rollcall in rollcall_data.rollcalls {
         let auto_sign_request =
             AutoSignRequest::get(rollcall.course_id, qq, client.clone()).await?;
-        if rollcall.is_number {
+        if rollcall.is_self_registration() {
+            match rollcall.status {
+                RollcallStatus::Absent => {
+                    trace!(rollcall = ?rollcall, "处理当前自主点名信息");
+                    responses.push(
+                        auto_sign_request
+                            .self_registration(rollcall.rollcall_id)
+                            .await?,
+                    );
+                }
+                RollcallStatus::OnCallFine => {
+                    trace!(rollcall=?rollcall,"当前自主点名状态已签到");
+                    responses.push(AutoSignResponse::self_registration_already_signed(
+                        rollcall.course_title,
+                    ));
+                }
+            }
+        } else if rollcall.is_number {
             match rollcall.status {
                 RollcallStatus::Absent => {
                     trace!(rollcall = ?rollcall, "处理当前数字签到信息");

@@ -58,6 +58,28 @@ pub mod auto_sign_response {
     #[derive(Serialize, Deserialize, Debug, Clone)]
     #[serde(tag = "status", content = "data")]
     #[serde(rename_all = "snake_case")]
+    pub enum SelfRegistrationSign {
+        Success(self_registration::Success),
+        AlreadySigned(self_registration::AlreadySigned),
+    }
+
+    pub mod self_registration {
+        use super::*;
+        #[derive(Serialize, Deserialize, Debug, Clone)]
+        pub struct Success {
+            pub course_name: String,
+            pub second_check: Option<RollcallStatus>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug, Clone)]
+        pub struct AlreadySigned {
+            pub course_name: String,
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone)]
+    #[serde(tag = "status", content = "data")]
+    #[serde(rename_all = "snake_case")]
     pub enum QRSign {
         Success(qr::Success),
         Pending(qr::Pending),
@@ -177,6 +199,7 @@ pub enum AutoSignResponse {
     Radar(auto_sign_response::RadarSign),
     Number(auto_sign_response::NumberSign),
     Qr(auto_sign_response::QRSign),
+    SelfRegistration(auto_sign_response::SelfRegistrationSign),
 }
 
 impl Display for AutoSignResponse {
@@ -231,6 +254,19 @@ impl Display for AutoSignResponse {
                         "未二维码签到{}，请用/sign查看状态，如果有人发送二维码会自动推送",
                         data.course_name
                     )?;
+                }
+            },
+            AutoSignResponse::SelfRegistration(sign) => match sign {
+                auto_sign_response::SelfRegistrationSign::Success(data) => {
+                    write!(
+                        f,
+                        "成功自主点名{}，二次确认结果为: {}",
+                        data.course_name,
+                        data.second_check.display()
+                    )?;
+                }
+                auto_sign_response::SelfRegistrationSign::AlreadySigned(data) => {
+                    write!(f, "自主点名{}已签到", data.course_name)?;
                 }
             },
         }
@@ -322,6 +358,24 @@ impl AutoSignResponse {
     pub fn qr_already_signed(course_name: String) -> Self {
         Self::Qr(auto_sign_response::QRSign::AlreadySigned(
             auto_sign_response::qr::AlreadySigned { course_name },
+        ))
+    }
+
+    pub fn self_registration_success(
+        course_name: String,
+        second_check: Option<RollcallStatus>,
+    ) -> Self {
+        Self::SelfRegistration(auto_sign_response::SelfRegistrationSign::Success(
+            auto_sign_response::self_registration::Success {
+                course_name,
+                second_check,
+            },
+        ))
+    }
+
+    pub fn self_registration_already_signed(course_name: String) -> Self {
+        Self::SelfRegistration(auto_sign_response::SelfRegistrationSign::AlreadySigned(
+            auto_sign_response::self_registration::AlreadySigned { course_name },
         ))
     }
 

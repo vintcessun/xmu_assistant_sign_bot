@@ -23,7 +23,9 @@ use crate::api::xmu_service::lnt::rollcalls::{Rollcall, RollcallStatus};
 use crate::api::xmu_service::lnt::{ProfileWithoutCache, Rollcalls};
 use crate::logic::helper::{get_client_from_cache, get_client_or_err_for_id};
 use crate::logic::rollcall::auto_sign_data::AutoSignResponse;
-use crate::logic::rollcall::auto_sign_data::auto_sign_response::{NumberSign, QRSign, RadarSign};
+use crate::logic::rollcall::auto_sign_data::auto_sign_response::{
+    NumberSign, QRSign, RadarSign, SelfRegistrationSign,
+};
 use crate::logic::rollcall::course_index::{current_index, spawn_upsert};
 use crate::logic::rollcall::data::LOGIN_DATA;
 use crate::logic::rollcall::data::TIMETABLE_GROUP;
@@ -397,7 +399,8 @@ impl Gathered {
             for rollcall in rollcalls {
                 // 二维码签到没法自动完成（要现场的码），改动前这条路径也只会产出被过滤掉的
                 // qr_pending。跳过它可以省掉一次进度查询和一整轮无效派发。
-                if !rollcall.is_number && !rollcall.is_radar {
+                // 自主点名也是两个标志都为 false，但它能直接应答，要留下。
+                if !rollcall.is_number && !rollcall.is_radar && !rollcall.is_self_registration() {
                     continue;
                 }
                 heal_index_if_stale(qq, rollcall.course_id, all_courses_of);
@@ -675,6 +678,10 @@ fn classify(response: &AutoSignResponse) -> (bool, bool) {
         AutoSignResponse::Qr(QRSign::Success(_)) => (true, true),
         AutoSignResponse::Qr(QRSign::AlreadySigned(_)) => (true, false),
         AutoSignResponse::Qr(QRSign::Pending(_)) => (false, false),
+        AutoSignResponse::SelfRegistration(SelfRegistrationSign::Success(data)) => {
+            (data.second_check == Some(RollcallStatus::OnCallFine), true)
+        }
+        AutoSignResponse::SelfRegistration(SelfRegistrationSign::AlreadySigned(_)) => (true, false),
     }
 }
 
@@ -726,7 +733,8 @@ async fn send_reports(
         if response.is_empty() {
             continue;
         }
-        let Some(group_id) = super::query_sign_group(qq).filter(|_| groups.contains_key(&qq)) else {
+        let Some(group_id) = super::query_sign_group(qq).filter(|_| groups.contains_key(&qq))
+        else {
             continue;
         };
         let params = SendGroupMessageParams {
@@ -754,7 +762,8 @@ async fn send_reports(
         if !NOTLOGIN_REMINDED.insert(qq) {
             continue;
         }
-        let Some(group_id) = super::query_sign_group(qq).filter(|_| groups.contains_key(&qq)) else {
+        let Some(group_id) = super::query_sign_group(qq).filter(|_| groups.contains_key(&qq))
+        else {
             continue;
         };
         let params = SendGroupMessageParams {
@@ -838,6 +847,21 @@ mod tests {
         assert_eq!(
             classify(&AutoSignResponse::qr_pending("课".into())),
             (false, false)
+        );
+        // 自主点名和数字/雷达一样：二次确认落地才记账
+        assert_eq!(
+            classify(&AutoSignResponse::self_registration_success(
+                "课".into(),
+                Some(RollcallStatus::OnCallFine)
+            )),
+            (true, true)
+        );
+        assert_eq!(
+            classify(&AutoSignResponse::self_registration_success(
+                "课".into(),
+                None
+            )),
+            (false, true)
         );
     }
 
@@ -1022,6 +1046,7 @@ mod tests {
                         is_radar: false,
                         rollcall_id: 100,
                         status: RollcallStatus::Absent,
+                        r#type: None,
                     },
                     Rollcall {
                         course_id: 2,
@@ -1030,14 +1055,25 @@ mod tests {
                         is_radar: true,
                         rollcall_id: 200,
                         status: RollcallStatus::Absent,
+                        r#type: Some("another".into()),
+                    },
+                    Rollcall {
+                        course_id: 3,
+                        course_title: "自主点名".into(),
+                        is_number: false,
+                        is_radar: false,
+                        rollcall_id: 300,
+                        status: RollcallStatus::Absent,
+                        r#type: Some("self_registration".into()),
                     },
                 ],
             }],
-            &HashMap::from([(-9006, vec![1, 2])]),
-            &HashMap::from([(-9006, vec![1, 2])]),
+            &HashMap::from([(-9006, vec![1, 2, 3])]),
+            &HashMap::from([(-9006, vec![1, 2, 3])]),
         );
         assert!(!gathered.found.contains_key(&100), "二维码签到不进入派发");
         assert!(gathered.found.contains_key(&200));
+        assert!(gathered.found.contains_key(&300), "自主点名要进入派发");
     }
 
     /// 时段开始必须试一次（提醒时机不变），时段进行中不再重复验活（这才是要省的）。
