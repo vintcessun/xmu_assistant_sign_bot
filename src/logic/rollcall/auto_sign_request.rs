@@ -310,12 +310,6 @@ impl AutoSignRequest {
         ))
     }
 
-    async fn radar_retry(&self, activity_id: i64) -> Result<AutoSignResponse> {
-        let (loc, try_type) =
-            SignData::location_retry(&self.client, activity_id, &self.device_id).await?;
-        self.radar_inner(activity_id, loc, true, try_type).await
-    }
-
     async fn radar_timetable(&self, activity_id: i64) -> Result<AutoSignResponse> {
         let data = crate::logic::rollcall::query_sign_time(self.qq)
             .ok_or(anyhow!("未找到用户的课程表数据"))?;
@@ -401,16 +395,13 @@ impl AutoSignRequest {
                 Err(e) => info!(qq, activity_id, error = %e, "雷达签到：三点定位法未成功"),
             }
         }
-        match self.radar_retry(activity_id).await {
-            Ok(r) => return Ok(r),
-            Err(e) => info!(qq, activity_id, error = %e, "雷达签到：多次尝试法未成功"),
-        }
-        // 兜底：四种策略都“失败”，但每次尝试其实都已向 /answer 提交过位置，
+        // 不再逐个楼去测距：位置库有四百多个点，最坏要发几百次请求。
+        // 兜底：三种策略都“失败”，但每次尝试其实都已向 /answer 提交过位置，
         // 服务端可能已据此把该活动记为已签到（如距离>300 的客户端保护先返回、
         // 或某次提交后的下游步骤出错）。这里回查真实状态，避免误报失败。
         if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
             let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
-            trace!(activity_id, "四种策略均失败，但服务端回查已签到");
+            trace!(activity_id, "三种策略均失败，但服务端回查已签到");
             return Ok(AutoSignResponse::radar_already_signed(
                 course_info.name.clone(),
             ));

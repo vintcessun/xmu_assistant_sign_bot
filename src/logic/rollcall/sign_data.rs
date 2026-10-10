@@ -11,7 +11,6 @@ use crate::{
         },
     },
     logic::rollcall::{
-        auto_sign_data::RadarType,
         auto_sign_request::AutoSignRequest,
         data::{SIGN_LOCATION_DATA, SIGN_NUMBER_DATA},
         location_utils::{GeoPoint, location_trilaterate},
@@ -92,43 +91,6 @@ impl SignData {
 
     pub async fn location_write(activity_id: i64, location: Arc<LocationStore>) {
         SIGN_LOCATION_DATA.insert(activity_id, location).ok();
-    }
-
-    pub async fn location_retry(
-        client: &SessionClient,
-        activity_id: i64,
-        device_id: &str,
-    ) -> Result<(Arc<LocationStore>, RadarType)> {
-        let mut student_location = None;
-        let mut student_distance = f64::MAX;
-
-        for e in &*LOCATIONS {
-            let lati = e.latitude;
-            let long = e.longitude;
-
-            let radar_distance =
-                AutoSignRequest::radar_distance(client, device_id, activity_id, lati, long).await?;
-            if radar_distance < student_distance {
-                student_location = Some(e);
-                student_distance = radar_distance;
-            }
-
-            if student_distance < 100.0 {
-                break;
-            };
-        }
-
-        if let Some(loc) = student_location {
-            let loc: LocationStore = loc.to_owned().into();
-            let loc = Arc::new(loc);
-            if student_distance < 100.0 {
-                Self::location_write(activity_id, loc.clone()).await;
-            }
-            if student_distance < 200.0 {
-                return Ok((loc, RadarType::Retry));
-            }
-        }
-        bail!("无法获取有效的位置信息，最近的距离为 {student_distance} 米");
     }
 
     /// 用位置库前三个点各测一次雷达距离，三点推算出老师的大致坐标。
