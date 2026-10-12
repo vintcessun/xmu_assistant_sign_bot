@@ -22,7 +22,9 @@ pub struct Rollcall {
     //pub is_expired: Option<Value>,
     //pub published_at: Option<Value>,
     //pub rollcall_status: Option<Value>,
-    //pub rollcall_time: Option<Value>,
+    /// 签到发起时刻（UTC，形如 `2026-07-10T06:25:12Z`），用来算发现延迟。
+    #[serde(default)]
+    pub rollcall_time: Option<String>,
     //pub scored: Option<Value>,
     //pub source: Option<Value>,
     //pub student_rollcall_id: Option<Value>,

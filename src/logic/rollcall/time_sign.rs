@@ -12,6 +12,11 @@
 //! 6. 派发时先让一个人跑完整流程，他会把签到码 / 雷达位置写进共享缓存，
 //!    后面的人直接走缓存法，省掉逐点探测的一大串请求；
 //! 7. 某人某场签到一旦确认落地就记账，后续轮次不再为他发任何请求。
+//!
+//! **推送加速**：JPush 收到某场点名（二维码除外）的推送后，[`on_rollcall_push`] 立刻唤醒一轮，
+//! 之后在常规轮之间每 3–5 秒穿插一轮「加速轮」。加速轮不派哨兵、不拉签到列表，
+//! 只按推送给的签到 id 查这一场的人数，过阈值就照常派发；签完、没人可签或超时即结束。
+//! 常规轮的节奏不受影响，推送漏了照样靠它兜底。阈值不因加速而放宽。
 
 use crate::abi::client::get_client;
 use crate::abi::echo::Echo;
@@ -29,6 +34,7 @@ use crate::logic::rollcall::auto_sign_data::auto_sign_response::{
 use crate::logic::rollcall::course_index::{current_index, spawn_upsert};
 use crate::logic::rollcall::data::LOGIN_DATA;
 use crate::logic::rollcall::data::TIMETABLE_GROUP;
+use crate::logic::rollcall::jpush_watch::PushKind;
 use crate::logic::rollcall::sign_data::get_on_call_total_num;
 use crate::logic::rollcall::spec_sign::spec_sign_request_inner;
 use crate::logic::rollcall::watch::{TickPlan, plan_tick};
@@ -47,10 +53,11 @@ use anyhow::Result;
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use std::{sync::LazyLock, time::Duration};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 
@@ -77,6 +84,19 @@ const WARM_RETRY: Duration = Duration::from_secs(5 * 60);
 const WARM_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// 会话预热的随机抖动窗口（秒）。时段开始时所有人都要预热，更要摊开。
 const WARM_SPREAD_SECS: u64 = 10;
+/// 常规轮（派哨兵拉签到列表）的间隔（秒）。
+const FULL_TICK_SECS: std::ops::Range<u64> = 20..40;
+/// 推送加速时加速轮的间隔（毫秒）。
+const HOT_TICK_MS: std::ops::Range<u64> = 3000..5000;
+/// 一场签到最多加速多久；签完或没人可签会提前结束。
+const HOT_TTL: Duration = Duration::from_secs(5 * 60);
+/// 加速中签到进度的缓存有效期，短于加速间隔，保证每个加速轮都是新数据。
+const HOT_PROGRESS_TTL: Duration = Duration::from_secs(2);
+/// 推送后至少过这么久，常规轮没看到这场签到才算它已经结束（防推送比签到列表先到）。
+const HOT_CLOSE_GRACE: Duration = Duration::from_secs(30);
+/// 同一个人同一场签到两次尝试之间的最短间隔。加速轮很密，签到失败（比如雷达几种策略都没成）
+/// 不能每几秒重发一遍；取值不超过常规轮的最短间隔，所以没有加速时行为和以前完全一样。
+const SIGN_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// 记录已因登录失效而提醒过的用户，避免定时任务每轮重复提醒。
 /// 登录恢复正常后会移除对应用户，下次再失效时可重新提醒一次。
@@ -118,6 +138,80 @@ static LAST_ACTIVE: LazyLock<DashMap<i64, Instant>> = LazyLock::new(DashMap::new
 /// `qq -> (上次预热时刻, 会话是否可用)`。时段内沿用这个结论，不再逐轮验活。
 static WARM_STATE: LazyLock<DashMap<i64, (Instant, bool)>> = LazyLock::new(DashMap::new);
 
+/// `(qq, rollcall_id) -> 上次派他去签的时刻`，配合 [`SIGN_RETRY_COOLDOWN`]。
+static SIGN_TRIED: LazyLock<DashMap<(i64, i64), Instant>> = LazyLock::new(DashMap::new);
+
+/// 一场正在加速的签到。
+struct Hot {
+    course_id: i64,
+    kind: PushKind,
+    /// 收到推送的时刻。
+    since: Instant,
+    /// 「人数达到阈值」是否已经记过日志，只记第一次。
+    reached: bool,
+}
+
+/// `qq -> 上次借他的会话查加速进度的时刻`。加速轮按最久没借过的轮换，
+/// 不把几十条进度查询压在同一个人身上。
+static PROGRESS_DUTY: LazyLock<DashMap<i64, Instant>> = LazyLock::new(DashMap::new);
+
+/// `rollcall_id -> 加速状态`。
+static HOT: LazyLock<DashMap<i64, Hot>> = LazyLock::new(DashMap::new);
+
+/// 收到推送时用它提前结束调度器的等待。
+static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// 下一次常规轮的时刻。加速轮穿插在中间，既不推迟也不提前它。
+static NEXT_FULL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn next_full() -> Option<Instant> {
+    *NEXT_FULL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// JPush 收到一场点名的推送：开始对它加速，并立刻唤醒一轮。同一场只会开始一次。
+pub fn on_rollcall_push(course_id: i64, rollcall_id: i64, kind: PushKind) {
+    let mut fresh = false;
+    HOT.entry(rollcall_id).or_insert_with(|| {
+        fresh = true;
+        Hot {
+            course_id,
+            kind,
+            since: Instant::now(),
+            reached: false,
+        }
+    });
+    if fresh {
+        info!(course_id, rollcall_id, kind = kind.label(), "推送加速开始");
+        WAKE.notify_one();
+    }
+}
+
+fn end_hot(rollcall_id: i64, reason: &str) {
+    if let Some((_, hot)) = HOT.remove(&rollcall_id) {
+        info!(
+            course_id = hot.course_id,
+            rollcall_id,
+            kind = hot.kind.label(),
+            elapsed_secs = format!("{:.1}", hot.since.elapsed().as_secs_f64()),
+            reason,
+            "推送加速结束"
+        );
+    }
+}
+
+fn end_all_hot(reason: &str) {
+    let ids: Vec<i64> = HOT.iter().map(|e| *e.key()).collect();
+    for id in ids {
+        end_hot(id, reason);
+    }
+}
+
+fn recently_tried(qq: i64, rollcall_id: i64) -> bool {
+    SIGN_TRIED
+        .get(&(qq, rollcall_id))
+        .is_some_and(|t| t.value().elapsed() < SIGN_RETRY_COOLDOWN)
+}
+
 pub struct TimeSignTask;
 
 #[async_trait]
@@ -125,7 +219,16 @@ impl TimeTask for TimeSignTask {
     type Output = ();
 
     fn interval(&self) -> Duration {
-        Duration::from_secs(uniform(20..40))
+        if !HOT.is_empty() {
+            return Duration::from_millis(uniform(HOT_TICK_MS));
+        }
+        next_full().map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn wake_signal(&self) -> Option<&Notify> {
+        Some(&WAKE)
     }
 
     fn name(&self) -> &'static str {
@@ -133,8 +236,14 @@ impl TimeTask for TimeSignTask {
     }
 
     async fn run(&self) -> Result<Self::Output> {
-        time_sign_task().await?;
-        Ok(())
+        // 常规轮到点了才派哨兵；没到点说明是推送唤醒的加速轮，只处理加速中的签到。
+        let full = next_full().is_none_or(|at| Instant::now() >= at);
+        let result = time_sign_task(full).await;
+        if full {
+            let next = Instant::now() + Duration::from_secs(uniform(FULL_TICK_SECS));
+            *NEXT_FULL.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+        }
+        result
     }
 }
 
@@ -183,7 +292,7 @@ struct Gathered {
     failed: HashSet<i64>,
 }
 
-async fn time_sign_task() -> Result<()> {
+async fn time_sign_task(full: bool) -> Result<()> {
     prune_caches();
 
     let course_time = TIME_SIGN_TASK.get_latest().await?;
@@ -208,6 +317,7 @@ async fn time_sign_task() -> Result<()> {
     }
 
     if active.is_empty() {
+        end_all_hot("没有活跃用户");
         return Ok(());
     }
 
@@ -215,6 +325,7 @@ async fn time_sign_task() -> Result<()> {
     // 时段进行中沿用这次的结论，不再逐人逐轮验活——那才是要砍掉的重复请求。
     let (active, mut notlogin) = warm_up(&active).await;
     if active.is_empty() {
+        end_all_hot("没有会话可用的活跃用户");
         send_reports(HashMap::new(), notlogin, &groups).await;
         return Ok(());
     }
@@ -250,39 +361,92 @@ async fn time_sign_task() -> Result<()> {
             courses_of.insert(qq, watched);
         }
     }
-    let last_duty: HashMap<i64, u64> = active
-        .iter()
-        .filter_map(|&qq| SCOUT_DUTY.get(&qq).map(|v| (qq, *v.value())))
-        .collect();
-    let plan = plan_tick(&active, &courses_of, &last_duty);
-    let tick = TICK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    for &qq in &plan.scouts {
-        SCOUT_DUTY.insert(qq, tick);
-    }
-    debug!(
-        tick,
-        active = active.len(),
-        scouts = plan.scouts.len(),
-        watched_courses = plan.members.len(),
-        "定时签到蹲守排班"
-    );
-
     let mut gathered = Gathered::default();
-    let outcomes = run_scouts(&plan.scouts).await;
-    gathered.absorb(outcomes, &courses_of, &all_courses_of);
-
-    // 哨兵掉线意味着它盯的课本轮没人看，立刻从同课的其他活跃用户里补位一次，别整轮漏掉。
-    let backups = pick_backups(&plan, &courses_of, &gathered);
-    if !backups.is_empty() {
-        debug!(backups = backups.len(), "哨兵失败，补位重试");
-        for &qq in &backups {
+    if full {
+        let last_duty: HashMap<i64, u64> = active
+            .iter()
+            .filter_map(|&qq| SCOUT_DUTY.get(&qq).map(|v| (qq, *v.value())))
+            .collect();
+        let plan = plan_tick(&active, &courses_of, &last_duty);
+        let tick = TICK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        for &qq in &plan.scouts {
             SCOUT_DUTY.insert(qq, tick);
         }
-        let outcomes = run_scouts(&backups).await;
+        debug!(
+            tick,
+            active = active.len(),
+            scouts = plan.scouts.len(),
+            watched_courses = plan.members.len(),
+            "定时签到蹲守排班"
+        );
+
+        let outcomes = run_scouts(&plan.scouts).await;
         gathered.absorb(outcomes, &courses_of, &all_courses_of);
+
+        // 哨兵掉线意味着它盯的课本轮没人看，立刻从同课的其他活跃用户里补位一次，别整轮漏掉。
+        let backups = pick_backups(&plan, &courses_of, &gathered);
+        if !backups.is_empty() {
+            debug!(backups = backups.len(), "哨兵失败，补位重试");
+            for &qq in &backups {
+                SCOUT_DUTY.insert(qq, tick);
+            }
+            let outcomes = run_scouts(&backups).await;
+            gathered.absorb(outcomes, &courses_of, &all_courses_of);
+        }
+
+        // 常规轮盯过这门课却没看到这场加速中的签到：它已经结束了，别再白查进度。
+        let closed: Vec<i64> = HOT
+            .iter()
+            .filter(|e| {
+                e.since.elapsed() >= HOT_CLOSE_GRACE
+                    && gathered.covered.contains(&e.course_id)
+                    && !gathered.found.contains_key(e.key())
+            })
+            .map(|e| *e.key())
+            .collect();
+        for id in closed {
+            end_hot(id, "签到列表里已经没有了");
+        }
     }
 
     let active_set: HashSet<i64> = active.iter().copied().collect();
+
+    // 加速中的签到：哨兵本轮没看到（加速轮根本不派哨兵）就按推送给的 id 直接处理，
+    // 进度借同课一个会话可用的活跃用户去查，按最久没借过的轮换。
+    let hot_now: Vec<(i64, i64)> = HOT.iter().map(|e| (*e.key(), e.course_id)).collect();
+    for (rollcall_id, course_id) in hot_now {
+        if gathered.found.contains_key(&rollcall_id) {
+            continue;
+        }
+        let members: Vec<i64> = index
+            .as_ref()
+            .and_then(|idx| idx.qq_of_course(course_id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|qq| active_set.contains(qq))
+            .collect();
+        if members.is_empty() {
+            end_hot(rollcall_id, "这门课没有活跃用户");
+            continue;
+        }
+        let Some((scout, client)) = members
+            .iter()
+            .filter_map(|&qq| warm_client(qq).map(|client| (qq, client)))
+            .min_by_key(|(qq, _)| PROGRESS_DUTY.get(qq).map(|t| *t.value()))
+        else {
+            debug!(rollcall_id, "加速中的签到暂时没有可用会话，等常规轮");
+            continue;
+        };
+        PROGRESS_DUTY.insert(scout, Instant::now());
+        gathered.found.insert(
+            rollcall_id,
+            Found {
+                course_id,
+                scout,
+                client,
+            },
+        );
+    }
     let mut reports: HashMap<i64, Vec<AutoSignResponse>> = HashMap::new();
     notlogin.extend(gathered.notlogin.iter().copied());
     let mut late: Vec<(i64, JoinHandle<SignOutcome>)> = Vec::new();
@@ -302,11 +466,22 @@ async fn time_sign_task() -> Result<()> {
         }
         targets.retain(|qq| active_set.contains(qq) && !is_signed(*qq, rollcall_id));
         if targets.is_empty() {
+            end_hot(rollcall_id, "需要签的人都签完了");
+            continue;
+        }
+        targets.retain(|&qq| !recently_tried(qq, rollcall_id));
+        if targets.is_empty() {
             continue;
         }
 
         // 进度查询整轮只发一条，而不是每个同课的人各发一条。
-        let Some((sign_num, student_num)) = progress(&found.client, rollcall_id).await else {
+        let hot_since = HOT.get(&rollcall_id).map(|h| h.since);
+        let ttl = if hot_since.is_some() {
+            HOT_PROGRESS_TTL
+        } else {
+            PROGRESS_TTL
+        };
+        let Some((sign_num, student_num)) = progress(&found.client, rollcall_id, ttl).await else {
             continue;
         };
         if sign_num < student_num * SIGN_THRESHOLD_PERCENT / 100 {
@@ -316,7 +491,14 @@ async fn time_sign_task() -> Result<()> {
             );
             continue;
         }
+        if let Some(since) = hot_since {
+            note_threshold_reached(rollcall_id, since, sign_num, student_num);
+        }
         trace!(rollcall_id, targets = targets.len(), "准备派发定时签到");
+        let tried_at = Instant::now();
+        for &qq in &targets {
+            SIGN_TRIED.insert((qq, rollcall_id), tried_at);
+        }
 
         // 领签：先让一个人跑完整流程，把签到码 / 雷达位置写进共享缓存。
         // 优先让哨兵打头阵——他的会话刚用过，最不容易卡在恢复登录上。
@@ -327,7 +509,17 @@ async fn time_sign_task() -> Result<()> {
         let leader = targets.swap_remove(leader_pos);
         let mut handle = tokio::spawn(sign_one(leader, rollcall_id));
         match tokio::time::timeout(LEADER_TIMEOUT, &mut handle).await {
-            Ok(Ok(outcome)) => absorb_sign(outcome, rollcall_id, &mut reports, &mut notlogin),
+            Ok(Ok(outcome)) => {
+                if let Some(since) = hot_since {
+                    info!(
+                        rollcall_id,
+                        leader_secs = format!("{:.1}", tried_at.elapsed().as_secs_f64()),
+                        since_push_secs = format!("{:.1}", since.elapsed().as_secs_f64()),
+                        "推送加速：领签完成"
+                    );
+                }
+                absorb_sign(outcome, rollcall_id, &mut reports, &mut notlogin)
+            }
             Ok(Err(e)) => error!(qq = leader, rollcall_id, error = ?e, "领签任务异常退出"),
             Err(_) => {
                 warn!(
@@ -366,6 +558,24 @@ async fn time_sign_task() -> Result<()> {
     Ok(())
 }
 
+/// 加速中的签到第一次过阈值时记一笔：推送后多久人数才够，是评估 1 分钟签到的关键数据。
+fn note_threshold_reached(rollcall_id: i64, since: Instant, sign_num: usize, student_num: usize) {
+    let Some(mut hot) = HOT.get_mut(&rollcall_id) else {
+        return;
+    };
+    if hot.reached {
+        return;
+    }
+    hot.reached = true;
+    info!(
+        rollcall_id,
+        since_push_secs = format!("{:.1}", since.elapsed().as_secs_f64()),
+        sign_num,
+        student_num,
+        "推送加速：人数达到阈值"
+    );
+}
+
 impl Gathered {
     fn absorb(
         &mut self,
@@ -397,7 +607,7 @@ impl Gathered {
             }
 
             for rollcall in rollcalls {
-                super::jpush_watch::note_polled(rollcall.course_id, rollcall.rollcall_id);
+                super::jpush_watch::note_polled(&rollcall);
                 // 二维码签到没法自动完成（要现场的码），改动前这条路径也只会产出被过滤掉的
                 // qr_pending。跳过它可以省掉一次进度查询和一整轮无效派发。
                 // 自主点名也是两个标志都为 false，但它能直接应答，要留下。
@@ -692,10 +902,14 @@ fn is_signed(qq: i64, rollcall_id: i64) -> bool {
         .is_some_and(|t| t.value().elapsed() < SIGNED_MARK_TTL)
 }
 
-async fn progress(client: &SessionClient, rollcall_id: i64) -> Option<(usize, usize)> {
+async fn progress(
+    client: &SessionClient,
+    rollcall_id: i64,
+    ttl: Duration,
+) -> Option<(usize, usize)> {
     if let Some(entry) = PROGRESS_CACHE.get(&rollcall_id) {
         let (at, sign_num, student_num) = *entry.value();
-        if at.elapsed() < PROGRESS_TTL {
+        if at.elapsed() < ttl {
             return Some((sign_num, student_num));
         }
     }
@@ -715,11 +929,21 @@ fn prune_caches() {
     SIGNED_MARK.retain(|_, at| at.elapsed() < SIGNED_MARK_TTL);
     PROGRESS_CACHE.retain(|_, v| v.0.elapsed() < PROGRESS_TTL);
     HEAL_TRIED.retain(|_, at| at.elapsed() < HEAL_COOLDOWN);
+    SIGN_TRIED.retain(|_, at| at.elapsed() < SIGN_RETRY_COOLDOWN);
+    let expired: Vec<i64> = HOT
+        .iter()
+        .filter(|e| e.since.elapsed() >= HOT_TTL)
+        .map(|e| *e.key())
+        .collect();
+    for id in expired {
+        end_hot(id, "超时");
+    }
     // 早就不活跃的人：清掉活跃/预热记录，下次上课自然会被当成新时段重新预热；
     // 当值记录也一并清掉，免得他隔天回来时因为“上次当班的轮次号很旧”被连着抓壮丁。
     LAST_ACTIVE.retain(|_, at| at.elapsed() < SIGNED_MARK_TTL);
     WARM_STATE.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
     SCOUT_DUTY.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
+    PROGRESS_DUTY.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
 }
 
 async fn send_reports(
@@ -1033,6 +1257,35 @@ mod tests {
     }
 
     #[test]
+    fn push_starts_hot_once_and_end_removes_it() {
+        // 负数 id 不会和线上真实签到撞上，也不和别的测试共享状态。
+        let rollcall_id = -9101;
+        on_rollcall_push(-1, rollcall_id, PushKind::Radar);
+        let since = HOT.get(&rollcall_id).map(|h| h.since);
+        on_rollcall_push(-1, rollcall_id, PushKind::Radar);
+        assert_eq!(
+            HOT.get(&rollcall_id).map(|h| h.since),
+            since,
+            "重复推送不重置加速"
+        );
+        end_hot(rollcall_id, "测试");
+        assert!(!HOT.contains_key(&rollcall_id));
+    }
+
+    #[test]
+    fn retry_cooldown_blocks_only_recent_attempts() {
+        let (qq, rollcall_id) = (-9102, -9102);
+        assert!(!recently_tried(qq, rollcall_id));
+        SIGN_TRIED.insert((qq, rollcall_id), Instant::now());
+        assert!(recently_tried(qq, rollcall_id));
+        SIGN_TRIED.insert(
+            (qq, rollcall_id),
+            Instant::now() - SIGN_RETRY_COOLDOWN - Duration::from_secs(1),
+        );
+        assert!(!recently_tried(qq, rollcall_id));
+    }
+
+    #[test]
     fn qr_rollcalls_are_not_watched() {
         let mut gathered = Gathered::default();
         gathered.absorb(
@@ -1048,6 +1301,7 @@ mod tests {
                         rollcall_id: 100,
                         status: RollcallStatus::Absent,
                         r#type: None,
+                        rollcall_time: None,
                     },
                     Rollcall {
                         course_id: 2,
@@ -1057,6 +1311,7 @@ mod tests {
                         rollcall_id: 200,
                         status: RollcallStatus::Absent,
                         r#type: Some("another".into()),
+                        rollcall_time: None,
                     },
                     Rollcall {
                         course_id: 3,
@@ -1066,6 +1321,7 @@ mod tests {
                         rollcall_id: 300,
                         status: RollcallStatus::Absent,
                         r#type: Some("self_registration".into()),
+                        rollcall_time: None,
                     },
                 ],
             }],

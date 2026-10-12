@@ -67,7 +67,16 @@ impl<T: TimeTask> TaskRunner<T> {
                 }
             }
 
-            tokio::time::sleep(self.task.interval()).await;
+            let pause = tokio::time::sleep(self.task.interval());
+            match self.task.wake_signal() {
+                Some(wake) => {
+                    tokio::select! {
+                        _ = pause => {}
+                        _ = wake.notified() => {}
+                    }
+                }
+                None => pause.await,
+            }
         }
     }
 
