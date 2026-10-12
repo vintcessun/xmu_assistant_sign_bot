@@ -329,13 +329,16 @@ impl AutoSignRequest {
             )
             .await?;
 
-        if student_distance.is_some_and(|d| d < 100.0) {
+        let second_check = self.check_signed_state(activity_id).await.ok();
+
+        // 共享给同场其他人的位置缓存以「二次确认已签到」为准：雷达应答可能不再带距离，
+        // 只看距离的话缓存永远写不进去。拿不到二次确认时退回看距离。
+        let confirmed = second_check == Some(RollcallStatus::OnCallFine);
+        if confirmed || student_distance.is_some_and(|d| d < 100.0) {
             SignData::location_write(activity_id, loc_src).await;
         } else if student_distance.is_some_and(|d| d > 300.0) {
             SignData::location_remove(activity_id).await?;
         }
-
-        let second_check = self.check_signed_state(activity_id).await.ok();
 
         Ok(AutoSignResponse::radar_success(
             course_info.name.clone(),
