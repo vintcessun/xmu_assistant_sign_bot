@@ -149,6 +149,8 @@ struct Hot {
     since: Instant,
     /// 「人数达到阈值」是否已经记过日志，只记第一次。
     reached: bool,
+    /// `qq -> 加速期间借他的会话查了几次进度`，结束时记日志，核对单人请求上限。
+    probes: HashMap<i64, u32>,
 }
 
 /// `qq -> 上次借他的会话查加速进度的时刻`。加速轮按最久没借过的轮换，
@@ -178,6 +180,7 @@ pub fn on_rollcall_push(course_id: i64, rollcall_id: i64, kind: PushKind) {
             kind,
             since: Instant::now(),
             reached: false,
+            probes: HashMap::new(),
         }
     });
     if fresh {
@@ -193,6 +196,9 @@ fn end_hot(rollcall_id: i64, reason: &str) {
             rollcall_id,
             kind = hot.kind.label(),
             elapsed_secs = format!("{:.1}", hot.since.elapsed().as_secs_f64()),
+            probes = hot.probes.values().sum::<u32>(),
+            probe_users = hot.probes.len(),
+            max_probes_per_user = hot.probes.values().max().copied().unwrap_or(0),
             reason,
             "推送加速结束"
         );
@@ -475,7 +481,10 @@ async fn time_sign_task(full: bool) -> Result<()> {
         }
 
         // 进度查询整轮只发一条，而不是每个同课的人各发一条。
-        let hot_since = HOT.get(&rollcall_id).map(|h| h.since);
+        let hot_since = HOT.get_mut(&rollcall_id).map(|mut h| {
+            *h.probes.entry(found.scout).or_default() += 1;
+            h.since
+        });
         let ttl = if hot_since.is_some() {
             HOT_PROGRESS_TTL
         } else {
