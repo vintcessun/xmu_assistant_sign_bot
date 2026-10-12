@@ -229,6 +229,21 @@ impl AutoSignRequest {
         let status = res.status();
         let body = res.text().await?;
         let snippet: String = body.chars().take(300).collect();
+        // 官方移动端只把 200 当签上；失败时响应体带 error_code，不再给距离
+        // （超出范围是 radar_out_of_rollcall_scope），这正是三点推算拿不到距离的原因。
+        if !status.is_success() {
+            let code = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                v.get("error_code")
+                    .map(|c| c.to_string().trim_matches('"').to_string())
+            });
+            info!(activity_id, %status, error_code = ?code, body = %snippet, "雷达应答失败");
+            match code.as_deref() {
+                Some("radar_out_of_rollcall_scope") => bail!("不在雷达签到范围内"),
+                Some("rollcall_position_invalid") => bail!("签到位置无效"),
+                Some(code) => bail!("雷达应答失败: HTTP {status} {code}"),
+                None => bail!("雷达应答失败: HTTP {status} {snippet}"),
+            }
+        }
         let radar_data: RadarSign = serde_json::from_str(&body)
             .map_err(|e| anyhow!("雷达应答解析失败: {e}，HTTP {status} {snippet}"))?;
         if radar_data.distance.is_none() {
@@ -354,6 +369,10 @@ impl AutoSignRequest {
             None if confirmed => self.own_distance(activity_id, user_info.id).await,
             d => d,
         };
+        // 应答成功却既没距离、也没确认签上：别当成功返回，交给下一种方法接着试。
+        if student_distance.is_none() && !confirmed {
+            bail!("雷达应答没有距离，二次确认也没有签上");
+        }
         if confirmed || student_distance.is_some_and(|d| d < 100.0) {
             SignData::location_write(activity_id, loc_src).await;
         } else if student_distance.is_some_and(|d| d > 300.0) {
