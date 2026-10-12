@@ -7,21 +7,28 @@ use serde::{Deserialize, Serialize};
 pub enum Status {
     OnCall,
     Absent,
+    /// 请假（`on_leave`）等其他状态。不收的话名单里有人请假，整个响应都会解析失败。
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct StudentDetail {
     pub status: Status,
+    /// 雷达签到时离老师的距离（米）。只有签上的人才有，没签上的一律是 null。
+    #[serde(default)]
+    pub distance: Option<f64>,
+    /// 对应 `/api/profile` 的 `id`。
+    #[serde(default)]
+    pub student_id: Option<i64>,
     //pub comment: Option<Value>,
     //pub department: Option<Value>,
-    //pub distance: Option<Value>,
     //pub grade: Option<Value>,
     //pub klass: Option<Value>,
     //pub name: Option<Value>,
     //pub nickname: Option<Value>,
     //pub rollcall_status: Option<Value>,
     //pub status_detail: Option<Value>,
-    //pub student_id: Option<Value>,
     //pub updated_at: Option<Value>,
     //pub user_no: Option<Value>,
 }
@@ -48,6 +55,26 @@ pub struct StudentRollcallsResponse {
     "https://lnt.xmu.edu.cn/api/rollcall/{rollcall_id:i64}/student_rollcalls"
 )]
 pub struct StudentRollcalls;
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn on_leave_and_distance_parse() {
+        let data: StudentRollcallsResponse = serde_json::from_str(
+            r#"{"number_code":null,"student_rollcalls":[
+                {"status":"on_call","distance":6.17,"student_id":1},
+                {"status":"absent","distance":null,"student_id":2},
+                {"status":"on_leave","student_id":3}]}"#,
+        )
+        .unwrap();
+        let s = &data.student_rollcalls;
+        assert_eq!(s[0].distance, Some(6.17));
+        assert_eq!(s[1].distance, None);
+        assert_eq!(s[2].status, Status::Other);
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -283,7 +283,7 @@ pub async fn get_on_call_total_num(
         .iter()
         .map(|x| match x.status {
             Status::OnCall => 1,
-            Status::Absent => 0,
+            Status::Absent | Status::Other => 0,
         })
         .sum::<_>();
 

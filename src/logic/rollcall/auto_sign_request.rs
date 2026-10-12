@@ -5,7 +5,7 @@ use crate::{
         network::SessionClient,
         xmu_service::{
             jw::LocationStore,
-            lnt::{CourseData, Profile, Rollcalls, rollcalls::RollcallStatus},
+            lnt::{CourseData, Profile, Rollcalls, StudentRollcalls, rollcalls::RollcallStatus},
             location::{LOCATIONS, Location, Region},
         },
     },
@@ -237,6 +237,21 @@ impl AutoSignRequest {
         Ok(radar_data.distance)
     }
 
+    /// 从签到名单里读回自己这次签到的距离。读不到（接口失败、名单里没有自己、距离为 null）就是 `None`。
+    async fn own_distance(&self, activity_id: i64, user_id: i64) -> Option<f64> {
+        match StudentRollcalls::get_from_client(&self.client, activity_id).await {
+            Ok(data) => data
+                .student_rollcalls
+                .iter()
+                .find(|s| s.student_id == Some(user_id))
+                .and_then(|s| s.distance),
+            Err(e) => {
+                warn!(activity_id, error = %e, "从签到名单读回自己的雷达距离失败");
+                None
+            }
+        }
+    }
+
     async fn radar_inner(
         &self,
         activity_id: i64,
@@ -334,6 +349,11 @@ impl AutoSignRequest {
         // 共享给同场其他人的位置缓存以「二次确认已签到」为准：雷达应答可能不再带距离，
         // 只看距离的话缓存永远写不进去。拿不到二次确认时退回看距离。
         let confirmed = second_check == Some(RollcallStatus::OnCallFine);
+        // 应答没带距离但已经签上：签到名单里自己那条会记下距离（没签上的一律是 null），多一次只读请求读回来。
+        let student_distance = match student_distance {
+            None if confirmed => self.own_distance(activity_id, user_info.id).await,
+            d => d,
+        };
         if confirmed || student_distance.is_some_and(|d| d < 100.0) {
             SignData::location_write(activity_id, loc_src).await;
         } else if student_distance.is_some_and(|d| d > 300.0) {
