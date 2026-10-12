@@ -1,0 +1,3 @@
+scripts/stats/*.sh text eol=lf
+scripts/stats/*.py text eol=lf
+scripts/stats/*.service text eol=lf
