@@ -3,8 +3,8 @@ mod auto_sign;
 mod auto_sign_data;
 mod auto_sign_request;
 mod course_index;
-mod jpush_watch;
 mod data;
+mod jpush_watch;
 mod location_utils;
 mod push_sign;
 mod qr_sign;
@@ -36,4 +36,6 @@ pub use push_sign::push_sign_request;
 pub use qr_sign::qr_sign_request;
 pub use sign::sign_request;
 pub use spec_sign::spec_sign_request;
-pub use timetable::{is_sign_time_active_now, query_sign_group, query_sign_time, update_sign_time, update_sign_group};
+pub use timetable::{
+    is_sign_time_active_now, query_sign_group, query_sign_time, update_sign_group, update_sign_time,
+};

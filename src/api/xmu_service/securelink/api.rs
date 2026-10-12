@@ -236,7 +236,10 @@ impl SecureLinkApi {
     }
 
     pub fn access_token(&self) -> Option<&str> {
-        self.session.access_token.as_deref().or(self.token.as_deref())
+        self.session
+            .access_token
+            .as_deref()
+            .or(self.token.as_deref())
     }
 
     pub fn sl_server_type(&mut self) -> Result<String> {

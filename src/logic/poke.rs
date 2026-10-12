@@ -1,8 +1,8 @@
 use crate::abi::message::event_notice::Notify;
 use crate::abi::{logic_import::*, message::from_str};
 use crate::logic::Notice;
-use crate::logic::status::render_card;
 use crate::logic::rollcall::update_sign_group;
+use crate::logic::status::render_card;
 
 #[handler(msg_type=Notice)]
 pub async fn poke(ctx: Context) -> Result<()> {

@@ -139,7 +139,10 @@ mod tests {
         let (status, body) = call(&router, "GET", format!("/guard/{id}/state"), None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["unlocked"], false);
-        assert!(body["password_updated_at"].is_number(), "应能看到口令设置时间");
+        assert!(
+            body["password_updated_at"].is_number(),
+            "应能看到口令设置时间"
+        );
 
         let (status, _) = call(
             &router,

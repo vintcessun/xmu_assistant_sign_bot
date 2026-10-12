@@ -118,7 +118,10 @@ fn derive(salt: &[u8; 16], password: &str) -> [u8; 32] {
 
 /// 定时比较，避免通过响应耗时逐字节推断摘要。
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 /// 迭代摘要是纯 CPU 工作，放到阻塞线程池，避免拖住 axum 的工作线程。
@@ -451,7 +454,10 @@ mod tests {
             assert!(guard.unlock("wrong-password").await.is_err());
         }
         assert!(guard.status().locked);
-        assert!(guard.unlock(PASSWORD).await.is_err(), "锁定期内正确口令也拒绝");
+        assert!(
+            guard.unlock(PASSWORD).await.is_err(),
+            "锁定期内正确口令也拒绝"
+        );
 
         remove_guard(&guard.id);
         forget_secret(qq).await?;

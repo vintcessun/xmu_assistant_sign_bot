@@ -166,8 +166,8 @@ pub struct Distribute;
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use crate::api::xmu_service::login::castgc_get_session;
+    use crate::api::xmu_service::testenv;
 
     use super::*;
     use anyhow::Result;

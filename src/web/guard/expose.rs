@@ -213,7 +213,9 @@ async fn lock_handler(Path(params): Path<IdPath>, token: GuardToken) -> impl Int
 pub fn require(id: &str, token: &str) -> Result<Arc<Guard>, (StatusCode, Json<serde_json::Value>)> {
     verify(id, token).ok_or((
         StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({ "detail": "访问令牌无效、已过期或已被他人顶下线，请重新输入口令" })),
+        Json(
+            serde_json::json!({ "detail": "访问令牌无效、已过期或已被他人顶下线，请重新输入口令" }),
+        ),
     ))
 }
 

@@ -79,7 +79,11 @@ fn escape_filename_for_path(filename: &str) -> String {
 }
 
 /// 下载为临时文件（用完 drop 后自动清理），不再持久化到 data/file。
-pub async fn download_to_temp(client: SessionClient, url: &str, filename: &str) -> Result<TempFile> {
+pub async fn download_to_temp(
+    client: SessionClient,
+    url: &str,
+    filename: &str,
+) -> Result<TempFile> {
     download_to_backend::<TempFile>(client, url, filename).await
 }
 
@@ -458,8 +462,8 @@ async fn download_parallel_benchmarked(
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
 
     #[test]
     fn test_parse_total_from_content_range() {

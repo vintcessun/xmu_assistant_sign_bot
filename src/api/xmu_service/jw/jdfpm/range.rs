@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
     app = "https://jw.xmu.edu.cn/appShow?appId=4767629148181062"
 )]
 pub struct GpaRange {
-    pub wid: String,                 // 成绩范围唯一ID（申请绩点计算时的 CJFWWID）
-    pub xsmc: String,                // 显示名称，如“自入学以来 含校选”
-    pub jsxnxq: String,              // 结束学年学期
-    pub jsxnxqdm: Option<String>,    // 结束学年学期代码（“自入学以来”为 null）
-    pub ksxnxqdm: Option<String>,    // 开始学年学期代码（“自入学以来”为 null）
-    pub sfxgxk: String,              // 是否含校选（"1"/"0"）
-    pub sfxgxk_display: String,      // 是否含校选显示（"是"/"否"）
+    pub wid: String,              // 成绩范围唯一ID（申请绩点计算时的 CJFWWID）
+    pub xsmc: String,             // 显示名称，如“自入学以来 含校选”
+    pub jsxnxq: String,           // 结束学年学期
+    pub jsxnxqdm: Option<String>, // 结束学年学期代码（“自入学以来”为 null）
+    pub ksxnxqdm: Option<String>, // 开始学年学期代码（“自入学以来”为 null）
+    pub sfxgxk: String,           // 是否含校选（"1"/"0"）
+    pub sfxgxk_display: String,   // 是否含校选显示（"是"/"否"）
 }
 
 impl GpaRange {
@@ -33,8 +33,8 @@ pub struct GpaRangeRequest {}
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
 
     #[tokio::test]
     async fn test() -> Result<()> {

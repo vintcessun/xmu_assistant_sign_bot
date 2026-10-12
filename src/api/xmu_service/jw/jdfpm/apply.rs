@@ -39,7 +39,11 @@ impl GpaApply {
         range_wid: &str,
         range_name: &str,
     ) -> Result<GpaApplyOutcome> {
-        debug!(range_wid = range_wid, range_name = range_name, "提交绩点计算申请");
+        debug!(
+            range_wid = range_wid,
+            range_name = range_name,
+            "提交绩点计算申请"
+        );
         let resp = Self::call_client(
             client,
             &GpaApplyRequest {
@@ -56,7 +60,11 @@ impl GpaApply {
             }
             // 教务把“重复申请”当成错误码返回，但对调用方而言结果同样可用。
             Some(msg) if msg.contains("无需重复申请") || msg.contains("已有有效") => {
-                info!(range_wid = range_wid, msg = msg, "绩点计算结果已存在，跳过申请");
+                info!(
+                    range_wid = range_wid,
+                    msg = msg,
+                    "绩点计算结果已存在，跳过申请"
+                );
                 Ok(GpaApplyOutcome::AlreadyExists)
             }
             Some(msg) => bail!("申请绩点计算失败: {msg}"),

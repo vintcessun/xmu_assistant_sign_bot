@@ -119,10 +119,10 @@ pub async fn login_password(
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use crate::api::network::SessionClient;
     use crate::api::xmu_service::jw::Zzy;
     use crate::api::xmu_service::lnt::Profile;
+    use crate::api::xmu_service::testenv;
     use std::io::{self, Write};
     use std::sync::Arc;
 

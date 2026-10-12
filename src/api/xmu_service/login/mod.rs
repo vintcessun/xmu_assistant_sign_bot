@@ -153,8 +153,8 @@ pub async fn castgc_get_session(castgc: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod session_test {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
     use anyhow::Result;
 
     #[tokio::test]

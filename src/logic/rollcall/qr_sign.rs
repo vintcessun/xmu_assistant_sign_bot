@@ -115,7 +115,11 @@ pub async fn qr_sign_request(data: &str) -> Result<Vec<QrSignResponse>> {
     // 索引未就绪 / 无该课匹配时兜底全量推送，保证不漏签。
     let qq_list: Vec<i64> = match qq_for_course(parsed.course_id).await {
         Some(list) if !list.is_empty() => {
-            debug!(course_id = parsed.course_id, count = list.len(), "按选课索引精准推送");
+            debug!(
+                course_id = parsed.course_id,
+                count = list.len(),
+                "按选课索引精准推送"
+            );
             list
         }
         _ => {

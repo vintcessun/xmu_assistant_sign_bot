@@ -56,13 +56,12 @@ pub struct ChooseTimetable;
 /// 教务的 `xnxqdm` 是等长数字串（`20253` 是 2025-2026 学年小学期，`20261` 是下一学年第一学期），
 /// 数值最大的那行就是最新学期。个别代码万一不是纯数字，退回字典序，不让一行脏数据把整件事拖垮。
 fn latest_semester(rows: &[ScheduleListResponse]) -> Option<&ScheduleListResponse> {
-    rows.iter()
-        .max_by(
-            |a, b| match (a.xnxqdm.parse::<u64>(), b.xnxqdm.parse::<u64>()) {
-                (Ok(x), Ok(y)) => x.cmp(&y),
-                _ => a.xnxqdm.cmp(&b.xnxqdm),
-            },
-        )
+    rows.iter().max_by(
+        |a, b| match (a.xnxqdm.parse::<u64>(), b.xnxqdm.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => a.xnxqdm.cmp(&b.xnxqdm),
+        },
+    )
 }
 
 /// 从整条消息里剥掉命令本身，只留用户写的描述。
@@ -161,8 +160,8 @@ impl ChooseTimetable {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use crate::api::xmu_service::jw::get_castgc_client;
+    use crate::api::xmu_service::testenv;
 
     use super::*;
     use anyhow::Result;

@@ -165,8 +165,8 @@ fn between(text: &str, start: &str, end: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
 
     /// 真实证明 PDF 的提取结果（姓名/学号已脱敏，排版换行原样保留）。
     /// 注意“绩点排名20”被版面硬换行切成了“绩点排名2”和“0。成绩以…”。
@@ -199,9 +199,12 @@ mod tests {
 绩点证明 
 
 ";
-        assert_eq!(normalize_text(raw), "厦门大学
+        assert_eq!(
+            normalize_text(raw),
+            "厦门大学
 
-绩点证明");
+绩点证明"
+        );
     }
 
     #[test]
@@ -282,7 +285,9 @@ mod tests {
         let pdf = GpaCertificate::download_from_client(&client, &wid, true).await?;
         // 顺手落盘，方便 extract_sample_pdf 复跑与人工核对。
         tokio::fs::create_dir_all("data/temp").await.ok();
-        tokio::fs::write("data/temp/gpa_certificate.pdf", &pdf).await.ok();
+        tokio::fs::write("data/temp/gpa_certificate.pdf", &pdf)
+            .await
+            .ok();
 
         let text = GpaCertificate::extract_text(pdf).await?;
         println!("提取正文:");

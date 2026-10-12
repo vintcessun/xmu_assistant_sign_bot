@@ -82,7 +82,10 @@ pub fn import_securelink_config() -> Result<ImportSummary> {
             .get("sl_server_type")
             .and_then(|x| x.as_str())
             .map(str::to_string);
-        summary.base_url = v.get("base_url").and_then(|x| x.as_str()).map(str::to_string);
+        summary.base_url = v
+            .get("base_url")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
     }
 
     info!(

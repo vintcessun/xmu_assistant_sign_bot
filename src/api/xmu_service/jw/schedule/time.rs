@@ -28,8 +28,8 @@ pub struct ScheduleTimeRequest<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
     use anyhow::Result;
 
     #[tokio::test]

@@ -25,14 +25,14 @@ pub struct GpaRecord {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "UPPERCASE", default)]
 pub struct GpaRecordDetail {
-    pub wid: String,       // 计算结果唯一ID（打印绩点证明用的 wid）
-    pub sqjlwid: String,   // 申请记录唯一ID
-    pub xh: String,        // 学号
-    pub cjfwwid: String,   // 成绩范围唯一ID
-    pub cjfwmc: String,    // 成绩范围名称
-    pub gpa: String,       // 平均学分绩点
-    pub jqpjf: String,     // 加权平均分
-    pub sspjf: String,     // 算术平均分
+    pub wid: String,     // 计算结果唯一ID（打印绩点证明用的 wid）
+    pub sqjlwid: String, // 申请记录唯一ID
+    pub xh: String,      // 学号
+    pub cjfwwid: String, // 成绩范围唯一ID
+    pub cjfwmc: String,  // 成绩范围名称
+    pub gpa: String,     // 平均学分绩点
+    pub jqpjf: String,   // 加权平均分
+    pub sspjf: String,   // 算术平均分
     // 排名未公开时教务给的是 "*"；这三个字段最有可能出现 null，统一退化成空串。
     #[serde(deserialize_with = "crate::abi::utils::null_to_default")]
     pub zygpapm: String, // 专业绩点排名
@@ -40,14 +40,14 @@ pub struct GpaRecordDetail {
     pub zyjqpjfpm: String, // 专业加权平均分排名
     #[serde(deserialize_with = "crate::abi::utils::null_to_default")]
     pub zysspjfpm: String, // 专业算术平均分排名
-    pub cyjszyrs: String,  // 参与计算的专业人数
-    pub cyjscjms: f64,     // 参与计算的成绩门数
-    pub jssj: String,      // 成绩截止日期
-    pub sqsj: String,      // 申请时间
-    pub sxsj: String,      // 失效时间
-    pub sfyx: bool,        // 是否有效
-    pub sfzx: String,      // 是否在校
-    pub sfxspm: bool,      // 是否显示排名
+    pub cyjszyrs: String, // 参与计算的专业人数
+    pub cyjscjms: f64,    // 参与计算的成绩门数
+    pub jssj: String,     // 成绩截止日期
+    pub sqsj: String,     // 申请时间
+    pub sxsj: String,     // 失效时间
+    pub sfyx: bool,       // 是否有效
+    pub sfzx: String,     // 是否在校
+    pub sfxspm: bool,     // 是否显示排名
 }
 
 impl GpaRecordResponse {
@@ -89,8 +89,8 @@ pub struct GpaRecordRequest {}
 
 #[cfg(test)]
 mod tests {
-    use crate::api::xmu_service::testenv;
     use super::*;
+    use crate::api::xmu_service::testenv;
 
     #[tokio::test]
     async fn test() -> Result<()> {
@@ -112,7 +112,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_valid_for("67465a77314b4110a3a35901165ba41f"));
         // 打印证明用的是 ZX.WID，而不是 SQJLWID。
-        assert_eq!(rows[0].print_wid(), Some("595D0B9C75D637D8E06302431BACC8D8"));
+        assert_eq!(
+            rows[0].print_wid(),
+            Some("595D0B9C75D637D8E06302431BACC8D8")
+        );
 
         let zx = rows[0].zx.as_ref().expect("ZX 应存在");
         assert_eq!(zx.gpa, "3.73");
