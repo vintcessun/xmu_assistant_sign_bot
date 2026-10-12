@@ -123,28 +123,30 @@ async fn task_save_handler(
     Path(params): Path<TaskPath>,
     Json(payload): Json<SaveTaskRequest>,
 ) -> impl IntoResponse {
-    let task_data = match task::take_valid_task(&params.id) {
-        Some(task_data) => task_data,
-        None => {
-            return (
-                StatusCode::GONE,
-                Json(serde_json::json!({ "detail": "编辑任务不存在、已提交或已过期" })),
-            )
-                .into_response();
-        }
+    let gone = || {
+        (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "detail": "编辑任务不存在、已提交或已过期" })),
+        )
+            .into_response()
+    };
+    let bad_request = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "detail": msg })),
+        )
+            .into_response()
+    };
+    // 先校验再作废任务：校验没过时链接还能用，改完可以再提交。
+    let Some(task_data) = task::get_valid_task(&params.id) else {
+        return gone();
     };
 
     let mut times = Vec::with_capacity(payload.courses.len());
     for course in &payload.courses {
         match parse_course_view(course) {
             Ok(c) => times.push(c),
-            Err(msg) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "detail": msg })),
-                )
-                    .into_response();
-            }
+            Err(msg) => return bad_request(msg),
         }
     }
 
@@ -152,6 +154,27 @@ async fn task_save_handler(
     let old = &task_data.course_time;
     let course_time =
         ScheduleCourseTime::with_campus(times, old.campus.clone(), old.campus_from_jw);
+
+    // 填了但位置库里对不上的地点不收：存进去也没有坐标，雷达签到用不上。留空可以。
+    let unknown: Vec<String> = course_time
+        .times
+        .iter()
+        .filter(|t| t.location.pos.is_none())
+        .filter_map(|t| {
+            let loc = t.location.location_str.as_deref()?.trim();
+            (!loc.is_empty()).then(|| format!("「{}」的「{loc}」", t.name))
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return bad_request(format!(
+            "以下地点在位置库里找不到：{}。请改成楼名加教室号（如 西部片区2号楼107、爱秋体育馆），不确定可以先留空",
+            unknown.join("、")
+        ));
+    }
+
+    if task::take_valid_task(&params.id).is_none() {
+        return gone();
+    }
     match update_sign_time(task_data.qq, course_time).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -243,4 +266,41 @@ fn parse_course_view(course: &CourseView) -> Result<CourseTime, String> {
         week_mask: BitField32::new(course.week_mask),
         day,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::xmu_service::location::Region;
+
+    fn course(location: Option<&str>) -> CourseView {
+        CourseView {
+            name: "马拉松".into(),
+            class_code: String::new(),
+            location: location.map(str::to_string),
+            start: 16 * 60 + 40,
+            end: 18 * 60 + 15,
+            day: "Tuesday".into(),
+            week_mask: 0xFFFF,
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_location_is_rejected_and_link_stays_valid() {
+        let empty = ScheduleCourseTime::with_campus(vec![], Some(Region::XiangAn), true);
+        let url = task::create_edit_task_url(90000000001, &empty);
+        let id = url.rsplit('/').next().unwrap().to_string();
+
+        let resp = task_save_handler(
+            Path(TaskPath { id: id.clone() }),
+            Json(SaveTaskRequest {
+                courses: vec![course(Some("火星楼101")), course(None)],
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // 校验没过，链接还能接着用
+        assert!(task::get_valid_task(&id).is_some());
+    }
 }

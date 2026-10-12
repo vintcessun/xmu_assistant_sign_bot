@@ -594,18 +594,36 @@ impl LocationService {
         self.query(fullname)
     }
 
-    /// 按关键词找地点：名字包含关键词，或关键词包含名字（「爱秋」「爱秋体育馆」都能找到爱秋体育馆）。
-    /// 给了校区就只在该校区里找；名字完全相同的排在最前。
-    pub fn search(&self, keyword: &str, campus: Option<&Region>) -> Vec<Arc<Location>> {
-        let mut found: Vec<Arc<Location>> = self
-            .locations
-            .iter()
-            .filter(|loc| campus.is_none_or(|c| &loc.region == c))
-            .filter(|loc| loc.name.contains(keyword) || keyword.contains(loc.name))
+    /// 按关键词挑一个地点（/radarsign）。给了校区就只在该校区里找，依次：
+    /// 1. 名字和关键词完全相同；
+    /// 2. 关键词里包含库里的名字（「西部片区2号楼107」），取法和课表解析 [`Self::query_in`] 一致；
+    /// 3. 库里的名字包含关键词（「爱秋」→ 爱秋体育馆），只有一个才算数。
+    ///
+    /// 挑不出来时返回 `Err`：空表示没找到，多个表示关键词太模糊。
+    pub fn pick(
+        &self,
+        keyword: &str,
+        campus: Option<&Region>,
+    ) -> Result<Arc<Location>, Vec<Arc<Location>>> {
+        let scope = || {
+            self.locations
+                .iter()
+                .filter(move |loc| campus.is_none_or(|c| &loc.region == c))
+        };
+        if let Some(loc) = scope().find(|loc| loc.name == keyword) {
+            return Ok(loc.clone());
+        }
+        if let Some(loc) = scope().find(|loc| keyword.contains(loc.name)) {
+            return Ok(loc.clone());
+        }
+        let mut found: Vec<_> = scope()
+            .filter(|loc| loc.name.contains(keyword))
             .cloned()
             .collect();
-        found.sort_by_key(|loc| loc.name != keyword);
-        found
+        if found.len() == 1 {
+            return Ok(found.remove(0));
+        }
+        Err(found)
     }
 
     pub fn get(&self, id: usize) -> Option<Arc<Location>> {
@@ -667,13 +685,50 @@ mod tests {
     }
 
     #[test]
-    fn search_by_keyword() {
-        let hit = LOCATIONS.search("爱秋", Some(&Region::XiangAn));
-        assert_eq!(hit.len(), 1);
-        assert_eq!(hit[0].name, "爱秋体育馆");
-        let hit = LOCATIONS.search("爱秋体育馆", Some(&Region::XiangAn));
-        assert_eq!(hit[0].name, "爱秋体育馆");
-        assert!(LOCATIONS.search("爱秋", Some(&Region::SiMing)).is_empty());
+    fn pick_by_keyword() {
+        let xa = Some(&Region::XiangAn);
+        assert_eq!(LOCATIONS.pick("爱秋", xa).unwrap().name, "爱秋体育馆");
+        assert_eq!(LOCATIONS.pick("爱秋体育馆", xa).unwrap().name, "爱秋体育馆");
+        // 课表里的完整教室名，和课表解析取到的是同一栋
+        for room in [
+            "西部片区2号楼107",
+            "学武楼（1号楼）C105",
+            "坤銮楼（2号楼）A305",
+        ] {
+            assert_eq!(
+                LOCATIONS.pick(room, xa).unwrap().name,
+                LOCATIONS.query_in(room, xa).unwrap().name
+            );
+        }
+        assert!(
+            LOCATIONS
+                .pick("爱秋", Some(&Region::SiMing))
+                .unwrap_err()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pick_samples_from_env() {
+        let Ok(path) = std::env::var("XMU_LOC_SAMPLES") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        for line in text.lines().skip(1) {
+            let Some((_, room)) = line.split_once(' ') else {
+                continue;
+            };
+            let show = |r: Option<&Region>| match LOCATIONS.pick(room, r) {
+                Ok(l) => format!("{:?}{}", l.region, l.name),
+                Err(v) if v.is_empty() => "无".to_string(),
+                Err(v) => format!("多个{}", v.len()),
+            };
+            println!(
+                "SAMPLE {line} => 翔安:{} 思明:{}",
+                show(Some(&Region::XiangAn)),
+                show(Some(&Region::SiMing))
+            );
+        }
     }
 
     #[test]

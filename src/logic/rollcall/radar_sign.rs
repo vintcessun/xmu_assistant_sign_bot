@@ -34,12 +34,10 @@ pub async fn radar_sign(ctx: Context) -> Result<()> {
     // 校区取课表里存的；没有课表就在全部校区里找。
     let campus = query_sign_time(qq).and_then(|t| t.campus.clone());
     let campus_name = campus.as_ref().map_or("全部校区", |c| c.name());
-    let found = LOCATIONS.search(&keyword, campus.as_ref());
-    let loc = match found.as_slice() {
-        [] => bail!("在{campus_name}没找到「{keyword}」"),
-        [only] => only.clone(),
-        [first, ..] if first.name == keyword => first.clone(),
-        many => {
+    let loc = match LOCATIONS.pick(&keyword, campus.as_ref()) {
+        Ok(loc) => loc,
+        Err(many) if many.is_empty() => bail!("在{campus_name}没找到「{keyword}」"),
+        Err(many) => {
             let names = many
                 .iter()
                 .take(10)
