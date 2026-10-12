@@ -1,0 +1,12 @@
+[Unit]
+Description=xmu-assistant-bot 资源采样与推送加速日报
+After=xmu-assistant-bot.service
+
+[Service]
+ExecStart=/usr/bin/bash /root/bot/stats/perf_sampler.sh
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

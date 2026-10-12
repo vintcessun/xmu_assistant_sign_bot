@@ -43,3 +43,18 @@ pwsh scripts/cargo.ps1 build --release
 - **PowerShell 7+**（`pwsh`）。Linux/macOS 安装：<https://learn.microsoft.com/powershell/scripting/install/installing-powershell>
 - **LLVM/Clang**（提供 libclang）。Windows 用 LLVM 官方安装包；Debian/Ubuntu：`apt install libclang-dev clang`。
 - 想在 Windows 去掉兼容宏，装 **Clang ≥ 新版 MSVC STL 要求的版本**即可：<https://github.com/llvm/llvm-project/releases>
+
+## 线上统计（`stats/`）
+
+服务器上常驻的资源采样 + 推送加速日报，装在 `/root/bot/stats/`：
+
+- `perf_sampler.sh`：每 30 秒记一次机器人进程的内存 / CPU / 线程 / 句柄 / JPush 与学校代理连接数，
+  写 `/root/bot/data/stats/perf-YYYYMMDD.csv`；每小时生成当天报告 `report-YYYYMMDD.txt`，保留 30 天。
+  由 `xmu-bot-stats.service` 常驻（`systemctl status xmu-bot-stats`）。
+- `jpush_report.py`：解析日志出报告（JPush 连接与推送、推送/轮询对照与漏推率、推送加速的过阈值与领签耗时、
+  单人进度查询数、签到告警、性能），末尾「疑点」列出需要人看的情况。随时手动跑：
+
+```bash
+ssh aliyun python3 /root/bot/stats/jpush_report.py
+ssh aliyun python3 /root/bot/stats/jpush_report.py --since "2026-10-12 07:00" --until "2026-10-12 12:00"
+```
