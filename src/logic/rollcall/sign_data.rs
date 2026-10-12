@@ -25,7 +25,9 @@ use tracing::{info, warn};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RadarSign {
-    pub distance: f64,
+    /// 有人反映雷达应答不再带距离，缺了按 `None` 处理，不让整次签到解析失败。
+    #[serde(default)]
+    pub distance: Option<f64>,
     //id: Option<Value>,
     //status: Option<Value>,
     //status_name: Option<Value>,
@@ -112,7 +114,8 @@ impl SignData {
                     loc.latitude,
                     loc.longitude,
                 )
-                .await?;
+                .await?
+                .ok_or(anyhow!("雷达应答没有返回距离，无法三点推算"))?;
                 location.push((loc, radar_distance));
             }
         }
@@ -156,7 +159,8 @@ impl SignData {
                 loc.latitude,
                 loc.longitude,
             )
-            .await?;
+            .await?
+            .ok_or(anyhow!("雷达应答没有返回距离，无法确认推算位置"))?;
             let loc: LocationStore = loc.to_owned().into();
             let loc = Arc::new(loc);
             if sign_dis < 100.0 {

@@ -504,6 +504,14 @@ pub enum Region {
 }
 
 impl Region {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Region::XiangAn => "翔安校区",
+            Region::SiMing => "思明校区",
+            Region::ZhangZhou => "漳州校区",
+        }
+    }
+
     /// 教务学籍里的「学校校区代码」（`XXXQDM`）：1 思明，6 翔安，9 漳州。
     pub fn from_jw_code(code: &str) -> Option<Self> {
         match code.trim() {
@@ -586,6 +594,20 @@ impl LocationService {
         self.query(fullname)
     }
 
+    /// 按关键词找地点：名字包含关键词，或关键词包含名字（「爱秋」「爱秋体育馆」都能找到爱秋体育馆）。
+    /// 给了校区就只在该校区里找；名字完全相同的排在最前。
+    pub fn search(&self, keyword: &str, campus: Option<&Region>) -> Vec<Arc<Location>> {
+        let mut found: Vec<Arc<Location>> = self
+            .locations
+            .iter()
+            .filter(|loc| campus.is_none_or(|c| &loc.region == c))
+            .filter(|loc| loc.name.contains(keyword) || keyword.contains(loc.name))
+            .cloned()
+            .collect();
+        found.sort_by_key(|loc| loc.name != keyword);
+        found
+    }
+
     pub fn get(&self, id: usize) -> Option<Arc<Location>> {
         self.locations.get(id).cloned()
     }
@@ -642,6 +664,16 @@ mod tests {
         // 实测的点排在最前。
         assert_eq!(LOCATIONS.query("学武楼C201").unwrap().name, "学武");
         assert_eq!(LOCATIONS.get(0).unwrap().name, "学武");
+    }
+
+    #[test]
+    fn search_by_keyword() {
+        let hit = LOCATIONS.search("爱秋", Some(&Region::XiangAn));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "爱秋体育馆");
+        let hit = LOCATIONS.search("爱秋体育馆", Some(&Region::XiangAn));
+        assert_eq!(hit[0].name, "爱秋体育馆");
+        assert!(LOCATIONS.search("爱秋", Some(&Region::SiMing)).is_empty());
     }
 
     #[test]

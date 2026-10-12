@@ -21,7 +21,8 @@ pub mod auto_sign_response {
             pub student_location: String,
             pub latitude: f32,
             pub longitude: f32,
-            pub student_distance: f64,
+            /// 雷达应答没带距离时为 `None`。
+            pub student_distance: Option<f64>,
             pub try_type: RadarType,
             pub second_check: Option<RollcallStatus>,
         }
@@ -207,14 +208,18 @@ impl Display for AutoSignResponse {
         match self {
             AutoSignResponse::Radar(radar_sign) => match radar_sign {
                 auto_sign_response::RadarSign::Success(data) => {
+                    let distance = match data.student_distance {
+                        Some(d) => format!("{d:.2}米"),
+                        None => "未返回".to_string(),
+                    };
                     write!(
                         f,
-                        "成功雷达签到{}，签到位置为：{}({:.6}, {:.6})，距离为：{:.2}米，签到方法为: {}，二次确认结果为: {}",
+                        "成功雷达签到{}，签到位置为：{}({:.6}, {:.6})，距离为：{}，签到方法为: {}，二次确认结果为: {}",
                         data.course_name,
                         data.student_location,
                         data.latitude,
                         data.longitude,
-                        data.student_distance,
+                        distance,
                         data.try_type,
                         data.second_check.display()
                     )?;
@@ -282,6 +287,8 @@ pub enum RadarType {
     Triple,
     /// 三点推算的坐标不在任何已知的楼附近，直接拿原始坐标去签（位置报「未知」）。
     TripleUnknown,
+    /// 用户用 /radarsign 指定的地点。
+    Manual,
 }
 
 impl Display for RadarType {
@@ -292,6 +299,7 @@ impl Display for RadarType {
             Self::Cache => write!(f, "缓存法"),
             Self::Triple => write!(f, "三点定位法"),
             Self::TripleUnknown => write!(f, "三点推算兜底"),
+            Self::Manual => write!(f, "手动指定地点"),
         }?;
         Ok(())
     }
@@ -303,7 +311,7 @@ impl AutoSignResponse {
         student_location: String,
         latitude: f32,
         longitude: f32,
-        student_distance: f64,
+        student_distance: Option<f64>,
         try_type: RadarType,
         second_check: Option<RollcallStatus>,
     ) -> Self {

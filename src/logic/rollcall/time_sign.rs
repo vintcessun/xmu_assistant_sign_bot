@@ -1049,7 +1049,7 @@ mod tests {
             "教室".into(),
             0.0,
             0.0,
-            1.0,
+            Some(1.0),
             RadarType::Cache,
             second_check,
         )

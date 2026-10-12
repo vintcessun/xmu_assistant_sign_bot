@@ -208,7 +208,7 @@ impl AutoSignRequest {
         activity_id: i64,
         latitude: f32,
         longitude: f32,
-    ) -> Result<f64> {
+    ) -> Result<Option<f64>> {
         let accuracy = uniform(80.0..120.0);
         let res = client
             .put_json(
@@ -226,7 +226,14 @@ impl AutoSignRequest {
             )
             .await?;
 
-        let radar_data = res.json::<RadarSign>().await?;
+        let status = res.status();
+        let body = res.text().await?;
+        let snippet: String = body.chars().take(300).collect();
+        let radar_data: RadarSign = serde_json::from_str(&body)
+            .map_err(|e| anyhow!("雷达应答解析失败: {e}，HTTP {status} {snippet}"))?;
+        if radar_data.distance.is_none() {
+            warn!(activity_id, %status, body = %snippet, "雷达应答没有返回距离");
+        }
         Ok(radar_data.distance)
     }
 
@@ -262,9 +269,11 @@ impl AutoSignRequest {
         )
         .await?;
 
-        if student_distance > 300.0 {
-            trace!(distance = student_distance, "签到距离较远，可能签到失败");
-            bail!("签到失败，距离过远，距离: {student_distance} 米");
+        if let Some(d) = student_distance
+            && d > 300.0
+        {
+            trace!(distance = d, "签到距离较远，可能签到失败");
+            bail!("签到失败，距离过远，距离: {d} 米");
         }
 
         self.client
@@ -320,9 +329,9 @@ impl AutoSignRequest {
             )
             .await?;
 
-        if student_distance < 100.0 {
+        if student_distance.is_some_and(|d| d < 100.0) {
             SignData::location_write(activity_id, loc_src).await;
-        } else if student_distance > 300.0 {
+        } else if student_distance.is_some_and(|d| d > 300.0) {
             SignData::location_remove(activity_id).await?;
         }
 
@@ -385,6 +394,31 @@ impl AutoSignRequest {
 
         self.radar_inner(activity_id, loc, false, RadarType::TripleUnknown)
             .await
+    }
+
+    /// 按用户指定的地点签（/radarsign）。answer PUT 一发出就算提交，出错时回查真实状态。
+    pub async fn radar_manual(
+        &self,
+        activity_id: i64,
+        loc: Arc<Location>,
+    ) -> Result<AutoSignResponse> {
+        let loc = Arc::new(LocationStore::from(loc));
+        match self
+            .radar_inner(activity_id, loc, true, RadarType::Manual)
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
+                    let course_info =
+                        CourseData::get_from_client(&self.client, self.course_id).await?;
+                    return Ok(AutoSignResponse::radar_already_signed(
+                        course_info.name.clone(),
+                    ));
+                }
+                Err(e)
+            }
+        }
     }
 
     /// 命中“已有人成功(<100m)”的位置缓存时，直接复用，避免逐个探测以减少请求次数。

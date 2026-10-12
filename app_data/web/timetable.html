@@ -68,6 +68,13 @@
                 该编辑链接已过期或已提交。系统已默认使用 /signtime
                 时保存的课表。
             </div>
+
+            <div
+                id="saved"
+                class="hidden bg-green-50 border border-green-200 rounded-xl p-6 text-green-800"
+            >
+                保存成功，定时签到已改用你刚提交的课表。这个编辑链接已失效，需要再改请重新发送 /signtime。
+            </div>
         </div>
 
         <script>
@@ -299,7 +306,7 @@
                             .getElementById("content")
                             .classList.add("hidden");
                         document
-                            .getElementById("expired")
+                            .getElementById("saved")
                             .classList.remove("hidden");
                         if (timer) clearInterval(timer);
                         return;

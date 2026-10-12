@@ -81,21 +81,35 @@ pub async fn send_qr_msg_and_wait<T: BotClient + BotHandler + fmt::Debug>(
             format!("https://ids.xmu.edu.cn/authserver/qrCode/qrCodeLogin.do?uuid={qrcode_id}");
 
         info!(user_id = id, "向用户发送扫码登录信息");
-        ctx.send_message(
-            MessageSend::new_message()
-                .at(id.to_string())
-                .text(format!("将为{id}登录：\n"))
-                .text("请使用企业微信扫码登录")
-                .image_url(qrcode_url)
-                .text("\n或者移动端直接点击链接登录：")
-                .text(qrcode_login)
-                .build(),
-        )
-        .await
-        .map_err(|e| {
-            error!(user_id = id, error = ?e, "发送二维码消息失败");
-            e
-        })?;
+        let with_image = ctx
+            .send_message(
+                MessageSend::new_message()
+                    .at(id.to_string())
+                    .text(format!("将为{id}登录：\n"))
+                    .text("请使用企业微信扫码登录")
+                    .image_url(qrcode_url)
+                    .text("\n或者移动端直接点击链接登录：")
+                    .text(qrcode_login.clone())
+                    .build(),
+            )
+            .await;
+        // NapCat 要自己去 ids 下载二维码图，偶尔下载失败整条消息就发不出去；退回只发链接。
+        if let Err(e) = with_image {
+            warn!(user_id = id, error = ?e, "带二维码图片的登录消息发送失败，改为只发链接");
+            ctx.send_message(
+                MessageSend::new_message()
+                    .at(id.to_string())
+                    .text(format!("将为{id}登录：\n"))
+                    .text("二维码图片发送失败，请在手机上点击链接登录：")
+                    .text(qrcode_login)
+                    .build(),
+            )
+            .await
+            .map_err(|e| {
+                error!(user_id = id, error = ?e, "发送二维码消息失败");
+                e
+            })?;
+        }
     }
 
     debug!(qrcode_id = qrcode_id, "等待用户扫码确认");
