@@ -454,9 +454,7 @@ impl AutoSignRequest {
                 if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
                     let course_info =
                         CourseData::get_from_client(&self.client, self.course_id).await?;
-                    return Ok(AutoSignResponse::radar_already_signed(
-                        course_info.name.clone(),
-                    ));
+                    return Ok(AutoSignResponse::radar_rechecked(course_info.name.clone()));
                 }
                 Err(e)
             }
@@ -506,10 +504,11 @@ impl AutoSignRequest {
         // 或某次提交后的下游步骤出错）。这里回查真实状态，避免误报失败。
         if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
             let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
-            trace!(activity_id, "三种策略均失败，但服务端回查已签到");
-            return Ok(AutoSignResponse::radar_already_signed(
-                course_info.name.clone(),
-            ));
+            info!(
+                qq,
+                activity_id, "雷达签到：各方法都没拿到距离，但服务端回查已签到"
+            );
+            return Ok(AutoSignResponse::radar_rechecked(course_info.name.clone()));
         }
         // 真的都失败了：拿三点推算出的原始坐标直接签，位置报「未知」。
         if let Some(p) = estimate {

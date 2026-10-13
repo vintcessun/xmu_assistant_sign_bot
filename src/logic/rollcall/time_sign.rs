@@ -895,6 +895,7 @@ fn classify(response: &AutoSignResponse) -> (bool, bool) {
             (data.second_check == Some(RollcallStatus::OnCallFine), true)
         }
         AutoSignResponse::Radar(RadarSign::AlreadySigned(_)) => (true, false),
+        AutoSignResponse::Radar(RadarSign::Rechecked(_)) => (true, true),
         AutoSignResponse::Qr(QRSign::Success(_)) => (true, true),
         AutoSignResponse::Qr(QRSign::AlreadySigned(_)) => (true, false),
         AutoSignResponse::Qr(QRSign::Pending(_)) => (false, false),
@@ -1072,6 +1073,11 @@ mod tests {
         assert_eq!(
             classify(&AutoSignResponse::radar_already_signed("课".into())),
             (true, false)
+        );
+        // 机器人应答后学校没给距离、回查已签上：是机器人签的，要播报
+        assert_eq!(
+            classify(&AutoSignResponse::radar_rechecked("课".into())),
+            (true, true)
         );
         assert_eq!(
             classify(&AutoSignResponse::number_already_signed("课".into())),

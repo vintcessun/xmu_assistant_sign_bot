@@ -12,6 +12,9 @@ pub mod auto_sign_response {
     pub enum RadarSign {
         Success(radar::Success),
         AlreadySigned(radar::AlreadySigned),
+        /// 机器人发过应答，学校没给距离（如报超出范围），回查却已经签上。
+        /// 和 `AlreadySigned`（动手前就签过）不同，这是机器人签上的，要播报。
+        Rechecked(radar::AlreadySigned),
     }
     pub mod radar {
         use super::*;
@@ -210,7 +213,7 @@ impl Display for AutoSignResponse {
                 auto_sign_response::RadarSign::Success(data) => {
                     let distance = match data.student_distance {
                         Some(d) => format!("{d:.2}米"),
-                        None => "未返回".to_string(),
+                        None => "未知".to_string(),
                     };
                     write!(
                         f,
@@ -226,6 +229,13 @@ impl Display for AutoSignResponse {
                 }
                 auto_sign_response::RadarSign::AlreadySigned(data) => {
                     write!(f, "雷达签到{}已签到", data.course_name)?;
+                }
+                auto_sign_response::RadarSign::Rechecked(data) => {
+                    write!(
+                        f,
+                        "成功雷达签到{}，签到位置为：未知，距离为：未知，二次确认结果为: 已签到",
+                        data.course_name
+                    )?;
                 }
             },
             AutoSignResponse::Number(number_sign) => match number_sign {
@@ -325,6 +335,12 @@ impl AutoSignResponse {
                 try_type,
                 second_check,
             },
+        ))
+    }
+
+    pub fn radar_rechecked(course_name: String) -> Self {
+        Self::Radar(auto_sign_response::RadarSign::Rechecked(
+            auto_sign_response::radar::AlreadySigned { course_name },
         ))
     }
 
