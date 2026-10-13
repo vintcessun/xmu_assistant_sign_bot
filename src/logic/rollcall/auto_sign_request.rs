@@ -290,14 +290,28 @@ impl AutoSignRequest {
             (loc.latitude, loc.longitude)
         };
 
-        let student_distance = Self::radar_distance(
+        // 应答失败（如报超出范围）不给距离，但学校可能照样把人记成已签到：
+        // 回查一次，签上了就按这个地点算成功，免得接着三点推算白发请求。
+        let mut early_check = None;
+        let student_distance = match Self::radar_distance(
             &self.client,
             &self.device_id,
             activity_id,
             latitude,
             longitude,
         )
-        .await?;
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => match self.check_signed_state(activity_id).await {
+                Ok(RollcallStatus::OnCallFine) => {
+                    info!(qq = self.qq, activity_id, %try_type, error = %e, "雷达应答失败但回查已签到");
+                    early_check = Some(RollcallStatus::OnCallFine);
+                    None
+                }
+                _ => return Err(e),
+            },
+        };
 
         if let Some(d) = student_distance
             && d > 300.0
@@ -359,7 +373,10 @@ impl AutoSignRequest {
             )
             .await?;
 
-        let second_check = self.check_signed_state(activity_id).await.ok();
+        let second_check = match early_check {
+            Some(s) => Some(s),
+            None => self.check_signed_state(activity_id).await.ok(),
+        };
 
         // 共享给同场其他人的位置缓存以「二次确认已签到」为准：雷达应答可能不再带距离，
         // 只看距离的话缓存永远写不进去。拿不到二次确认时退回看距离。
