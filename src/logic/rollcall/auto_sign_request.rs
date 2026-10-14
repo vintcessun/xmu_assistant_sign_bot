@@ -236,7 +236,8 @@ impl AutoSignRequest {
                 v.get("error_code")
                     .map(|c| c.to_string().trim_matches('"').to_string())
             });
-            info!(activity_id, %status, error_code = ?code, body = %snippet, "雷达应答失败");
+            // 带上这次应答的坐标：超出范围的 400 有时状态已是 on_call_fine，要靠坐标分析原因。
+            info!(activity_id, latitude, longitude, %status, error_code = ?code, body = %snippet, "雷达应答失败");
             match code.as_deref() {
                 Some("radar_out_of_rollcall_scope") => bail!("不在雷达签到范围内"),
                 Some("rollcall_position_invalid") => bail!("签到位置无效"),
@@ -247,7 +248,9 @@ impl AutoSignRequest {
         let radar_data: RadarSign = serde_json::from_str(&body)
             .map_err(|e| anyhow!("雷达应答解析失败: {e}，HTTP {status} {snippet}"))?;
         if radar_data.distance.is_none() {
-            warn!(activity_id, %status, body = %snippet, "雷达应答没有返回距离");
+            warn!(activity_id, latitude, longitude, %status, body = %snippet, "雷达应答没有返回距离");
+        } else {
+            info!(activity_id, latitude, longitude, distance = ?radar_data.distance, "雷达应答成功");
         }
         Ok(radar_data.distance)
     }
@@ -521,9 +524,16 @@ impl AutoSignRequest {
         // 或某次提交后的下游步骤出错）。这里回查真实状态，避免误报失败。
         if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
             let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
+            // 诊断：超出范围却记成已签到时，签到名单里给自己记的距离是多少（只在这条路上多读一次）。
+            let recorded = match Profile::get(&self.session).await {
+                Ok(user) => self.own_distance(activity_id, user.id).await,
+                Err(_) => None,
+            };
             info!(
                 qq,
-                activity_id, "雷达签到：各方法都没拿到距离，但服务端回查已签到"
+                activity_id,
+                recorded_distance = ?recorded,
+                "雷达签到：各方法都没拿到距离，但服务端回查已签到"
             );
             return Ok(AutoSignResponse::radar_rechecked(course_info.name.clone()));
         }
