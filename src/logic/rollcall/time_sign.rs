@@ -896,6 +896,8 @@ fn classify(response: &AutoSignResponse) -> (bool, bool) {
         }
         AutoSignResponse::Radar(RadarSign::AlreadySigned(_)) => (true, false),
         AutoSignResponse::Radar(RadarSign::Rechecked(_)) => (true, true),
+        // 本场候选都试过了：播报一次提醒手动指定，不再自动重试。
+        AutoSignResponse::Radar(RadarSign::NeedManual(_)) => (true, true),
         AutoSignResponse::Qr(QRSign::Success(_)) => (true, true),
         AutoSignResponse::Qr(QRSign::AlreadySigned(_)) => (true, false),
         AutoSignResponse::Qr(QRSign::Pending(_)) => (false, false),
@@ -940,6 +942,7 @@ fn prune_caches() {
     PROGRESS_CACHE.retain(|_, v| v.0.elapsed() < PROGRESS_TTL);
     HEAL_TRIED.retain(|_, at| at.elapsed() < HEAL_COOLDOWN);
     SIGN_TRIED.retain(|_, at| at.elapsed() < SIGN_RETRY_COOLDOWN);
+    super::radar_plan::prune();
     let expired: Vec<i64> = HOT
         .iter()
         .filter(|e| e.since.elapsed() >= HOT_TTL)
@@ -1077,6 +1080,11 @@ mod tests {
         // 机器人应答后学校没给距离、回查已签上：是机器人签的，要播报
         assert_eq!(
             classify(&AutoSignResponse::radar_rechecked("课".into())),
+            (true, true)
+        );
+        // 候选都试过了：提醒一次，不再重试
+        assert_eq!(
+            classify(&AutoSignResponse::radar_need_manual("课".into())),
             (true, true)
         );
         assert_eq!(

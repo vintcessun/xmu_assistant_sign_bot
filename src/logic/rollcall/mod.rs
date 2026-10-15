@@ -5,10 +5,12 @@ mod auto_sign_request;
 mod course_index;
 mod data;
 mod jpush_watch;
-mod location_utils;
+// 三点推算已停用：学校接口超出范围不再给距离，算不出位置。代码留着备查。
+// mod location_utils;
 mod push_sign;
 mod qr_sign;
 mod qr_sign_parse;
+mod radar_plan;
 mod radar_sign;
 mod sign;
 mod sign_data;

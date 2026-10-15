@@ -7,21 +7,21 @@ use crate::{
                 StudentRollcalls, TimetableRollcalls, rollcalls::RollcallStatus,
                 student_rollcalls::Status,
             },
-            location::LOCATIONS,
+            // location::LOCATIONS,
         },
     },
     logic::rollcall::{
-        auto_sign_request::AutoSignRequest,
+        // auto_sign_request::AutoSignRequest,
         data::{SIGN_LOCATION_DATA, SIGN_NUMBER_DATA},
-        location_utils::{GeoPoint, location_trilaterate},
+        // location_utils::{GeoPoint, location_trilaterate},
     },
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::fmt::Display;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::warn;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RadarSign {
@@ -95,80 +95,80 @@ impl SignData {
         SIGN_LOCATION_DATA.insert(activity_id, location).ok();
     }
 
-    /// 用位置库前三个点各测一次雷达距离，三点推算出老师的大致坐标。
-    ///
-    /// 推算结果可能不在任何已知的楼附近——那时 [`Self::location_fix_triple`] 会失败，
-    /// 但坐标本身还能留给最后的兜底直接去签。
-    pub async fn triple_estimate(
-        client: &SessionClient,
-        activity_id: i64,
-        device_id: &str,
-    ) -> Result<GeoPoint> {
-        let mut location = Vec::with_capacity(3);
-        for i in 0..3 {
-            if let Some(loc) = LOCATIONS.get(i) {
-                let radar_distance = AutoSignRequest::radar_distance(
-                    client,
-                    device_id,
-                    activity_id,
-                    loc.latitude,
-                    loc.longitude,
-                )
-                .await?
-                .ok_or(anyhow!("雷达应答没有返回距离，无法三点推算"))?;
-                location.push((loc, radar_distance));
-            }
-        }
-        if location.len() < 3 {
-            bail!("可用的位置信息不足，无法使用三次定位计算");
-        }
+    // /// 用位置库前三个点各测一次雷达距离，三点推算出老师的大致坐标。
+    // ///
+    // /// 推算结果可能不在任何已知的楼附近——那时 [`Self::location_fix_triple`] 会失败，
+    // /// 但坐标本身还能留给最后的兜底直接去签。
+    // pub async fn triple_estimate(
+    // client: &SessionClient,
+    // activity_id: i64,
+    // device_id: &str,
+    // ) -> Result<GeoPoint> {
+    // let mut location = Vec::with_capacity(3);
+    // for i in 0..3 {
+    // if let Some(loc) = LOCATIONS.get(i) {
+    // let radar_distance = AutoSignRequest::radar_distance(
+    // client,
+    // device_id,
+    // activity_id,
+    // loc.latitude,
+    // loc.longitude,
+    // )
+    // .await?
+    // .ok_or(anyhow!("雷达应答没有返回距离，无法三点推算"))?;
+    // location.push((loc, radar_distance));
+    // }
+    // }
+    // if location.len() < 3 {
+    // bail!("可用的位置信息不足，无法使用三次定位计算");
+    // }
 
-        let point = |i: usize| GeoPoint {
-            lat: location[i].0.latitude,
-            lon: location[i].0.longitude,
-            dist: location[i].1,
-        };
-        let distances: Vec<String> = location
-            .iter()
-            .map(|(loc, d)| format!("{}={:.0}m", loc.name, d))
-            .collect();
-        match location_trilaterate(point(0), point(1), point(2)) {
-            Some(p) => {
-                info!(activity_id, lat = p.lat, lon = p.lon, distances = ?distances, "三点推算出签到位置");
-                Ok(p)
-            }
-            None => {
-                warn!(activity_id, distances = ?distances, "三点测距无法交汇，推算不出位置");
-                bail!("三点测距无法交汇，推算不出位置")
-            }
-        }
-    }
+    // let point = |i: usize| GeoPoint {
+    // lat: location[i].0.latitude,
+    // lon: location[i].0.longitude,
+    // dist: location[i].1,
+    // };
+    // let distances: Vec<String> = location
+    // .iter()
+    // .map(|(loc, d)| format!("{}={:.0}m", loc.name, d))
+    // .collect();
+    // match location_trilaterate(point(0), point(1), point(2)) {
+    // Some(p) => {
+    // info!(activity_id, lat = p.lat, lon = p.lon, distances = ?distances, "三点推算出签到位置");
+    // Ok(p)
+    // }
+    // None => {
+    // warn!(activity_id, distances = ?distances, "三点测距无法交汇，推算不出位置");
+    // bail!("三点测距无法交汇，推算不出位置")
+    // }
+    // }
+    // }
 
-    /// 把三点推算的坐标吸附到 100 米内的已知楼，再实测一次确认在 100 米内。
-    pub async fn location_fix_triple(
-        client: &SessionClient,
-        activity_id: i64,
-        device_id: &str,
-        estimate: GeoPoint,
-    ) -> Result<Arc<LocationStore>> {
-        if let Some(loc) = LOCATIONS.find(estimate.lat, estimate.lon, 100.0) {
-            let sign_dis = AutoSignRequest::radar_distance(
-                client,
-                device_id,
-                activity_id,
-                loc.latitude,
-                loc.longitude,
-            )
-            .await?
-            .ok_or(anyhow!("雷达应答没有返回距离，无法确认推算位置"))?;
-            let loc: LocationStore = loc.to_owned().into();
-            let loc = Arc::new(loc);
-            if sign_dis < 100.0 {
-                return Ok(loc);
-            }
-        }
-        bail!("三点推算的位置附近没有已知的楼");
-    }
+    // /// 把三点推算的坐标吸附到 100 米内的已知楼，再实测一次确认在 100 米内。
+    // pub async fn location_fix_triple(
+    // client: &SessionClient,
+    // activity_id: i64,
+    // device_id: &str,
+    // estimate: GeoPoint,
+    // ) -> Result<Arc<LocationStore>> {
+    // if let Some(loc) = LOCATIONS.find(estimate.lat, estimate.lon, 100.0) {
+    // let sign_dis = AutoSignRequest::radar_distance(
+    // client,
+    // device_id,
+    // activity_id,
+    // loc.latitude,
+    // loc.longitude,
+    // )
+    // .await?
+    // .ok_or(anyhow!("雷达应答没有返回距离，无法确认推算位置"))?;
+    // let loc: LocationStore = loc.to_owned().into();
+    // let loc = Arc::new(loc);
+    // if sign_dis < 100.0 {
+    // return Ok(loc);
+    // }
+    // }
+    // bail!("三点推算的位置附近没有已知的楼");
+    // }
 
     pub async fn location_remove(activity_id: i64) -> Result<()> {
         SIGN_LOCATION_DATA.remove(&activity_id)

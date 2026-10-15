@@ -15,6 +15,8 @@ pub mod auto_sign_response {
         /// 机器人发过应答，学校没给距离（如报超出范围），回查却已经签上。
         /// 和 `AlreadySigned`（动手前就签过）不同，这是机器人签上的，要播报。
         Rechecked(radar::AlreadySigned),
+        /// 本场候选地点都试过还没签上：提醒用户用 /radarsign 手动指定。
+        NeedManual(radar::AlreadySigned),
     }
     pub mod radar {
         use super::*;
@@ -230,6 +232,13 @@ impl Display for AutoSignResponse {
                 auto_sign_response::RadarSign::AlreadySigned(data) => {
                     write!(f, "雷达签到{}已签到", data.course_name)?;
                 }
+                auto_sign_response::RadarSign::NeedManual(data) => {
+                    write!(
+                        f,
+                        "雷达签到{}没有签上：同课历史、课表和常用楼的位置都不在签到范围内，请发送 /radarsign 上课地点（如 /radarsign 学武）手动指定",
+                        data.course_name
+                    )?;
+                }
                 auto_sign_response::RadarSign::Rechecked(data) => {
                     write!(
                         f,
@@ -299,6 +308,12 @@ pub enum RadarType {
     TripleUnknown,
     /// 用户用 /radarsign 指定的地点。
     Manual,
+    /// 这门课以前雷达签上过的地点。
+    History,
+    /// 同课同学课表里的地点。
+    Classmate,
+    /// 本校区常用的楼。
+    Campus,
 }
 
 impl Display for RadarType {
@@ -310,6 +325,9 @@ impl Display for RadarType {
             Self::Triple => write!(f, "三点定位法"),
             Self::TripleUnknown => write!(f, "三点推算兜底"),
             Self::Manual => write!(f, "手动指定地点"),
+            Self::History => write!(f, "同课历史位置"),
+            Self::Classmate => write!(f, "同学课表"),
+            Self::Campus => write!(f, "校区常用楼"),
         }?;
         Ok(())
     }
@@ -335,6 +353,12 @@ impl AutoSignResponse {
                 try_type,
                 second_check,
             },
+        ))
+    }
+
+    pub fn radar_need_manual(course_name: String) -> Self {
+        Self::Radar(auto_sign_response::RadarSign::NeedManual(
+            auto_sign_response::radar::AlreadySigned { course_name },
         ))
     }
 

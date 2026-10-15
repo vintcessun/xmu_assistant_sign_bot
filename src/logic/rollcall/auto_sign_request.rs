@@ -5,15 +5,21 @@ use crate::{
         network::SessionClient,
         xmu_service::{
             jw::LocationStore,
+            jw::ScheduleCourseTime,
             lnt::{CourseData, Profile, Rollcalls, StudentRollcalls, rollcalls::RollcallStatus},
-            location::{LOCATIONS, Location, Region},
+            location::Location,
         },
     },
     logic::rollcall::{
         auto_sign_data::{
             AutoSignResponse, RadarType, auto_sign_response::qr::QRSignSuccessResult,
         },
-        location_utils::GeoPoint,
+        course_index::qq_for_course,
+        query_sign_time,
+        radar_plan::{
+            self, Candidate, Claim, CourseRadarSpot, RADAR_COURSE_HISTORY, RADAR_WAIT, Source,
+            TRUSTED_DISTANCE, build_candidates, by_frequency, campus_fallbacks, resolve,
+        },
         sign_data::{RadarSign, SignData},
         utils::{generate_uuid, get_ts, string_similarity, uniform},
     },
@@ -23,7 +29,7 @@ use dashmap::DashMap;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::LazyLock;
-use tracing::{debug, info, trace, warn};
+use tracing::{info, warn};
 
 pub struct AutoSignRequest {
     pub device_id: String,
@@ -293,34 +299,21 @@ impl AutoSignRequest {
             (loc.latitude, loc.longitude)
         };
 
-        // 应答失败（如报超出范围）不给距离，但学校可能照样把人记成已签到：
-        // 回查一次，签上了就按这个地点算成功，免得接着三点推算白发请求。
-        let mut early_check = None;
-        let student_distance = match Self::radar_distance(
+        let student_distance = Self::radar_distance(
             &self.client,
             &self.device_id,
             activity_id,
             latitude,
             longitude,
         )
-        .await
-        {
-            Ok(d) => d,
-            Err(e) => match self.check_signed_state(activity_id).await {
-                Ok(RollcallStatus::OnCallFine) => {
-                    info!(qq = self.qq, activity_id, %try_type, error = %e, "雷达应答失败但回查已签到");
-                    early_check = Some(RollcallStatus::OnCallFine);
-                    None
-                }
-                _ => return Err(e),
-            },
-        };
+        .await?;
 
+        // 现在的接口只有签在范围内才回 200，回了就是签上了；老师设的范围 100–500 米不等，
+        // 距离远不代表失败，不能再按距离判失败（那样会白发更多应答）。
         if let Some(d) = student_distance
             && d > 300.0
         {
-            trace!(distance = d, "签到距离较远，可能签到失败");
-            bail!("签到失败，距离过远，距离: {d} 米");
+            info!(activity_id, distance = d, "雷达签上了，但距离较远");
         }
 
         self.client
@@ -376,10 +369,7 @@ impl AutoSignRequest {
             )
             .await?;
 
-        let second_check = match early_check {
-            Some(s) => Some(s),
-            None => self.check_signed_state(activity_id).await.ok(),
-        };
+        let second_check = self.check_signed_state(activity_id).await.ok();
 
         // 共享给同场其他人的位置缓存以「二次确认已签到」为准：雷达应答可能不再带距离，
         // 只看距离的话缓存永远写不进去。拿不到二次确认时退回看距离。
@@ -393,10 +383,22 @@ impl AutoSignRequest {
         if student_distance.is_none() && !confirmed {
             bail!("雷达应答没有距离，二次确认也没有签上");
         }
-        if confirmed || student_distance.is_some_and(|d| d < 100.0) {
+        if confirmed || student_distance.is_some_and(|d| d < TRUSTED_DISTANCE) {
             SignData::location_write(activity_id, loc_src).await;
         } else if student_distance.is_some_and(|d| d > 300.0) {
             SignData::location_remove(activity_id).await?;
+        }
+        // 同课历史位置：确认签上、且距离在 100 米内（一定在教室附近）才记，下次这门课第一个试它。
+        if confirmed && student_distance.is_some_and(|d| d < TRUSTED_DISTANCE) && loc.name != "未知"
+        {
+            let spot = CourseRadarSpot {
+                name: loc.name.to_string(),
+                region: loc.region.clone(),
+                at: chrono::Utc::now().timestamp(),
+            };
+            if let Err(e) = RADAR_COURSE_HISTORY.insert(self.course_id, Arc::new(spot)) {
+                warn!(course_id = self.course_id, error = %e, "写同课历史位置失败");
+            }
         }
 
         Ok(AutoSignResponse::radar_success(
@@ -410,53 +412,78 @@ impl AutoSignRequest {
         ))
     }
 
-    async fn radar_timetable(&self, activity_id: i64) -> Result<AutoSignResponse> {
-        let data = crate::logic::rollcall::query_sign_time(self.qq)
-            .ok_or(anyhow!("未找到用户的课程表数据"))?;
+    /// 收集这场点名的候选地点：同课历史位置、自己的课表、同学的课表、校区常用楼。
+    /// 只读本地数据，外加一次（通常有缓存的）课程信息请求。
+    async fn radar_candidates(&self) -> Result<Vec<Candidate>> {
         let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
+        let code = course_info.course_code.as_str();
+        let own = query_sign_time(self.qq);
 
-        let similarity_cal =
-            |course_name: &str| -> f64 { string_similarity(course_name, &course_info.name) };
+        let history: Vec<Arc<Location>> = RADAR_COURSE_HISTORY
+            .get(&self.course_id)
+            .and_then(|s| resolve(&s.name, &s.region))
+            .into_iter()
+            .collect();
+        let mine: Vec<Arc<Location>> = own
+            .as_deref()
+            .and_then(|t| timetable_location(t, code, Some(&course_info.name)))
+            .into_iter()
+            .collect();
+        // 同学的课表只按班级代码精确对（BJDM ≡ course_code），不猜名字。
+        let classmates = qq_for_course(self.course_id).await.unwrap_or_default();
+        let theirs = by_frequency(
+            classmates
+                .iter()
+                .filter(|&&qq| qq != self.qq)
+                .filter_map(|&qq| query_sign_time(qq))
+                .filter_map(|t| timetable_location(&t, code, None))
+                .collect(),
+        );
+        let region = own.as_ref().and_then(|t| t.campus.clone()).or_else(|| {
+            history
+                .iter()
+                .chain(&mine)
+                .chain(&theirs)
+                .next()
+                .map(|l| l.region.clone())
+        });
+        let campus = region.map(|r| campus_fallbacks(&r)).unwrap_or_default();
 
-        let loc = data
-            .times
-            .iter()
-            .map(|x| (similarity_cal(&x.name), x))
-            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let loc = loc.ok_or(anyhow!("获取时间表位置失败"))?.1.location.clone();
-
-        self.radar_inner(activity_id, loc, true, RadarType::Timetable)
-            .await
+        Ok(build_candidates(vec![
+            (Source::History, history),
+            (Source::Timetable, mine),
+            (Source::Classmate, theirs),
+            (Source::Campus, campus),
+        ]))
     }
 
-    async fn radar_triple(&self, activity_id: i64, estimate: GeoPoint) -> Result<AutoSignResponse> {
-        let loc =
-            SignData::location_fix_triple(&self.client, activity_id, &self.device_id, estimate)
-                .await?;
+    // async fn radar_triple(&self, activity_id: i64, estimate: GeoPoint) -> Result<AutoSignResponse> {
+    // let loc =
+    // SignData::location_fix_triple(&self.client, activity_id, &self.device_id, estimate)
+    // .await?;
 
-        self.radar_inner(activity_id, loc, true, RadarType::Triple)
-            .await
-    }
+    // self.radar_inner(activity_id, loc, true, RadarType::Triple)
+    // .await
+    // }
 
-    /// 最后的兜底：三点推算的坐标不在任何已知的楼附近，就直接拿这个坐标去签，位置报「未知」。
-    /// 不加随机偏移——这个点本身就是推算出来的，再抖动只会离得更远。
-    async fn radar_triple_unknown(
-        &self,
-        activity_id: i64,
-        estimate: GeoPoint,
-    ) -> Result<AutoSignResponse> {
-        // 校区取离推算点最近的已知楼所在的校区，只用于显示。
-        let region = LOCATIONS
-            .find(estimate.lat, estimate.lon, f64::MAX)
-            .map(|l| l.region.clone())
-            .unwrap_or(Region::XiangAn);
-        let loc = Location::new(region, "未知", estimate.lon, estimate.lat);
-        let loc = Arc::new(LocationStore::from(loc));
+    // /// 最后的兜底：三点推算的坐标不在任何已知的楼附近，就直接拿这个坐标去签，位置报「未知」。
+    // /// 不加随机偏移——这个点本身就是推算出来的，再抖动只会离得更远。
+    // async fn radar_triple_unknown(
+    // &self,
+    // activity_id: i64,
+    // estimate: GeoPoint,
+    // ) -> Result<AutoSignResponse> {
+    // // 校区取离推算点最近的已知楼所在的校区，只用于显示。
+    // let region = LOCATIONS
+    // .find(estimate.lat, estimate.lon, f64::MAX)
+    // .map(|l| l.region.clone())
+    // .unwrap_or(Region::XiangAn);
+    // let loc = Location::new(region, "未知", estimate.lon, estimate.lat);
+    // let loc = Arc::new(LocationStore::from(loc));
 
-        self.radar_inner(activity_id, loc, false, RadarType::TripleUnknown)
-            .await
-    }
+    // self.radar_inner(activity_id, loc, false, RadarType::TripleUnknown)
+    // .await
+    // }
 
     /// 按用户指定的地点签（/radarsign）。answer PUT 一发出就算提交，出错时回查真实状态。
     pub async fn radar_manual(
@@ -493,38 +520,65 @@ impl AutoSignRequest {
 }
 
 impl AutoSignRequest {
+    /// 雷达签到：先用本场缓存，再从本场候选队列里领还没人试过的地点，每人最多应答
+    /// [`radar_plan::MAX_CLAIMS_PER_USER`] 个候选。候选都试过还没签上，就提醒用户用 /radarsign 手动指定。
     pub async fn radar(&self, activity_id: i64) -> Result<AutoSignResponse> {
         let qq = self.qq;
-        match self.radar_cache(activity_id).await {
-            Ok(r) => return Ok(r),
-            Err(e) => debug!(qq, activity_id, error = %e, "雷达签到：缓存法未成功"),
-        }
-        match self.radar_timetable(activity_id).await {
-            Ok(r) => return Ok(r),
-            Err(e) => info!(qq, activity_id, error = %e, "雷达签到：课程表法未成功"),
-        }
-        // 三点推算只测一次，吸附已知楼失败时，坐标留给最后的兜底。
-        let estimate =
-            match SignData::triple_estimate(&self.client, activity_id, &self.device_id).await {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    info!(qq, activity_id, error = %e, "雷达签到：三点推算失败");
-                    None
+        let mut answers = 0;
+        let mut cache_tried = false;
+        let mut waited = false;
+        loop {
+            // 本场已经有人签上：直接用他的位置。
+            if !cache_tried && SignData::location(activity_id).await.is_some() {
+                cache_tried = true;
+                answers += 1;
+                match self.radar_cache(activity_id).await {
+                    Ok(r) => return Ok(r),
+                    Err(e) => info!(qq, activity_id, error = %e, "雷达签到：本场缓存位置没签上"),
                 }
+                continue;
+            }
+            let candidates = if radar_plan::has_plan(activity_id) {
+                Vec::new()
+            } else {
+                self.radar_candidates().await?
             };
-        if let Some(p) = estimate {
-            match self.radar_triple(activity_id, p).await {
-                Ok(r) => return Ok(r),
-                Err(e) => info!(qq, activity_id, error = %e, "雷达签到：三点定位法未成功"),
+            match radar_plan::claim(activity_id, qq, move || candidates) {
+                Claim::Try(index, c) => {
+                    answers += 1;
+                    info!(qq, activity_id, index, source = ?c.source, location = c.loc.name, "雷达签到：领到候选地点");
+                    let loc = Arc::new(LocationStore::from(c.loc));
+                    let r = self
+                        .radar_inner(activity_id, loc, true, c.source.radar_type())
+                        .await;
+                    radar_plan::release(activity_id);
+                    match r {
+                        Ok(r) => return Ok(r),
+                        Err(e) => {
+                            info!(qq, activity_id, index, error = %e, "雷达签到：候选地点没签上")
+                        }
+                    }
+                }
+                // 候选都被别人领走了、还在试：在本地等一会儿他们的结果（不发请求），再看缓存。
+                Claim::Wait if !waited => {
+                    waited = true;
+                    let start = std::time::Instant::now();
+                    while SignData::location(activity_id).await.is_none()
+                        && radar_plan::busy(activity_id)
+                        && start.elapsed() < RADAR_WAIT
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+                Claim::Wait | Claim::Capped | Claim::Exhausted => break,
             }
         }
-        // 不再逐个楼去测距：位置库有四百多个点，最坏要发几百次请求。
-        // 兜底：三种策略都“失败”，但每次尝试其实都已向 /answer 提交过位置，
-        // 服务端可能已据此把该活动记为已签到（如距离>300 的客户端保护先返回、
-        // 或某次提交后的下游步骤出错）。这里回查真实状态，避免误报失败。
-        if let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await {
+        // 发过应答的才回查：报错前学校可能已经记上了。
+        if answers > 0
+            && let Ok(RollcallStatus::OnCallFine) = self.check_signed_state(activity_id).await
+        {
             let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
-            // 诊断：超出范围却记成已签到时，签到名单里给自己记的距离是多少（只在这条路上多读一次）。
+            // 诊断：签到名单里给自己记的距离（只在这条路上多读一次）。
             let recorded = match Profile::get(&self.session).await {
                 Ok(user) => self.own_distance(activity_id, user.id).await,
                 Err(_) => None,
@@ -533,31 +587,40 @@ impl AutoSignRequest {
                 qq,
                 activity_id,
                 recorded_distance = ?recorded,
-                "雷达签到：各方法都没拿到距离，但服务端回查已签到"
+                "雷达签到：应答都没成功，但服务端回查已签到"
             );
             return Ok(AutoSignResponse::radar_rechecked(course_info.name.clone()));
         }
-        // 真的都失败了：拿三点推算出的原始坐标直接签，位置报「未知」。
-        if let Some(p) = estimate {
-            warn!(
+        if radar_plan::done_for(activity_id, qq) {
+            let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
+            info!(
                 qq,
-                activity_id,
-                lat = p.lat,
-                lon = p.lon,
-                "雷达签到：各方法都失败，用三点推算的原始坐标兜底（位置未知）"
+                activity_id, answers, "雷达签到：本场候选地点都试过了，提醒手动指定"
             );
-            match self.radar_triple_unknown(activity_id, p).await {
-                Ok(r) => return Ok(r),
-                Err(e) => warn!(
-                    qq,
-                    activity_id,
-                    lat = p.lat,
-                    lon = p.lon,
-                    error = %e,
-                    "雷达签到：三点推算兜底也失败"
-                ),
-            }
+            return Ok(AutoSignResponse::radar_need_manual(
+                course_info.name.clone(),
+            ));
         }
-        bail!("所有尝试雷达签到失败")
+        bail!("雷达签到这次没签上（应答 {answers} 次），等同场其他人的结果")
     }
+}
+
+/// 课表里这门课的上课地点。先按班级代码精确对；给了 `similar_name` 时对不上再按课程名最像的那节。
+fn timetable_location(
+    t: &ScheduleCourseTime,
+    code: &str,
+    similar_name: Option<&str>,
+) -> Option<Arc<Location>> {
+    let exact = (!code.is_empty())
+        .then(|| t.times.iter().find(|x| x.class_code == code))
+        .flatten();
+    let time = exact.or_else(|| {
+        let name = similar_name?;
+        t.times
+            .iter()
+            .map(|x| (string_similarity(&x.name, name), x))
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|x| x.1)
+    })?;
+    time.location.pos.clone().map(Arc::new)
 }
