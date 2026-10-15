@@ -15,6 +15,7 @@ use crate::api::{
     network::SessionClient,
     storage::HotTable,
     xmu_service::{
+        lnt::ProfileWithoutCache,
         location::{LOCATIONS, Location, Region},
         time::{TIME_ZONE, semester_start},
     },
@@ -375,16 +376,16 @@ static BACKFILL_DONE: LazyLock<HotTable<String, i64>> =
     LazyLock::new(|| HotTable::new("logic_radar_backfill_v1"));
 /// 回填时两次请求之间歇多久，别把请求挤在一起。
 const BACKFILL_SPACING: Duration = Duration::from_secs(2);
-/// 借会话的同学最多几位。
-const BACKFILL_POOL: usize = 10;
-/// 前这么多场一场都没查到 course_id，就认为接口不对，放弃且不写完成标记（修好后重启会重跑）。
+/// 前这么多门课一门都没查成功，就认为接口不对，放弃且不写完成标记（修好后重启会重跑）。
 const BACKFILL_PROBE: usize = 10;
-/// 从新到旧查，连续这么多场都不是本学期的课，就认为已经查到上学期了，停下。
-const BACKFILL_STOP_AFTER_MISSES: usize = 15;
+/// 一门课最多换几位同学去查（前一位查不了，比如会话坏了或者 403）。
+const BACKFILL_TRIES_PER_COURSE: usize = 2;
 
 /// 一次性回填同课历史位置。「本场位置缓存」表里存着以往每场签上的地点（rollcall_id -> 地点），
-/// 缺的是 rollcall_id 属于哪门课：按 rollcall_id 从新到旧，每场借一位同学的会话（轮流借）查一次点名详情
-/// 拿到 course_id，只要本学期的课，按课程累计签上次数。只跑一次，做完写标记。
+/// 缺的是 rollcall_id 属于哪门课；点名详情只有选了这门课的人能看（别人 403），
+/// 所以反过来按课程查：只查有人用定时签到的课，每门课借一位选了这门课的同学
+/// （用得最少的先借），查一次他在这门课的全部点名记录，和位置缓存对上的就计入这门课的历史位置。
+/// 只跑一次，做完写标记。
 pub fn spawn_backfill() {
     tokio::spawn(async {
         if let Err(e) = backfill().await {
@@ -398,7 +399,7 @@ async fn backfill() -> Result<()> {
     if BACKFILL_DONE.get(&done_key).is_some() {
         return Ok(());
     }
-    // 等选课索引建好：要靠它判断是不是本学期的课，也要靠它挑人借会话。
+    // 等选课索引建好：要靠它知道每门课有谁。
     let index = loop {
         if let Some(index) = current_index().await
             && index.course_count() > 0
@@ -407,165 +408,160 @@ async fn backfill() -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
     };
-    let courses: HashSet<i64> = index.course_ids().into_iter().collect();
-    let mut users = index.users();
-    users.sort_unstable();
-    // 只在少数几位同学之间轮流借，免得给每个人都恢复一次登录。
-    users.truncate(BACKFILL_POOL);
 
-    let mut spots: Vec<(i64, String)> = Vec::new();
+    let mut spots: HashMap<i64, String> = HashMap::new();
     for entry in &*SIGN_LOCATION_DATA {
         if let Some(s) = entry.value().location_str.clone()
             && !s.is_empty()
             && s != "未知"
         {
-            spots.push((*entry.key(), s));
+            spots.insert(*entry.key(), s);
         }
     }
-    // 从新到旧。
-    spots.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+    // 只查有人用定时签到的课：位置缓存只会来自这些人签的课。
+    let mut courses: Vec<(i64, Vec<i64>)> = index
+        .course_ids()
+        .into_iter()
+        .filter_map(|course_id| {
+            let members: Vec<i64> = index
+                .qq_of_course(course_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&qq| query_sign_time(qq).is_some())
+                .collect();
+            (!members.is_empty()).then_some((course_id, members))
+        })
+        .collect();
+    courses.sort_unstable_by_key(|(id, _)| *id);
     info!(
         spots = spots.len(),
         courses = courses.len(),
-        users = users.len(),
         "回填同课历史位置：开始"
     );
 
-    let mut sessions: HashMap<i64, SessionClient> = HashMap::new();
+    let mut sessions: HashMap<i64, (SessionClient, i64)> = HashMap::new();
     let mut uses: HashMap<i64, usize> = HashMap::new();
     let mut bad: HashSet<i64> = HashSet::new();
-    let mut turn = 0usize;
-    let (mut requests, mut written, mut misses, mut failed) = (0usize, 0usize, 0usize, 0usize);
-    let mut logged_shape = false;
+    let (mut requests, mut fetched, mut failed, mut matched_total, mut written) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
 
-    for (rollcall_id, raw) in spots {
-        if misses >= BACKFILL_STOP_AFTER_MISSES {
-            info!(
-                rollcall_id,
-                "回填同课历史位置：连续多场不是本学期的课，停下"
-            );
+    for (course_id, mut members) in courses {
+        if spots.is_empty() {
             break;
         }
-        // 轮流借：每次换下一位，会话坏了的跳过；最多试 3 位。
-        let mut detail = None;
-        let mut used = None;
-        for _ in 0..3 {
-            let Some(qq) = next_user(&users, &bad, &mut turn) else {
-                break;
-            };
-            match backfill_fetch(qq, rollcall_id, &mut sessions).await {
+        members.retain(|qq| !bad.contains(qq));
+        // 用得最少的先上；一样少时已经拿到会话的优先（省一次恢复登录）。
+        members.sort_by_key(|qq| {
+            (
+                uses.get(qq).copied().unwrap_or_default(),
+                !sessions.contains_key(qq),
+            )
+        });
+        let mut got = None;
+        for qq in members.into_iter().take(BACKFILL_TRIES_PER_COURSE) {
+            match backfill_fetch(qq, course_id, &mut sessions).await {
                 Ok(v) => {
                     requests += 1;
                     *uses.entry(qq).or_default() += 1;
-                    detail = Some(v);
-                    used = Some(qq);
+                    got = Some((qq, v));
                     break;
                 }
                 Err((session_bad, e)) => {
-                    warn!(qq, rollcall_id, session_bad, error = %e, "回填同课历史位置：这次没查到，换人");
+                    warn!(qq, course_id, session_bad, error = %e, "回填同课历史位置：这位同学查不了，换人");
                     if session_bad {
                         bad.insert(qq);
                     } else {
                         requests += 1;
+                        *uses.entry(qq).or_default() += 1;
                     }
                 }
             }
         }
         tokio::time::sleep(BACKFILL_SPACING).await;
-        let (Some(detail), Some(qq)) = (detail, used) else {
+        let Some((qq, body)) = got else {
             failed += 1;
-            if written == 0 && failed >= BACKFILL_PROBE {
+            if fetched == 0 && failed >= BACKFILL_PROBE {
                 warn!(
                     failed,
-                    "回填同课历史位置：前几场都查不到，放弃（不写完成标记）"
+                    "回填同课历史位置：前几门课都查不了，放弃（不写完成标记）"
                 );
                 return Ok(());
             }
             continue;
         };
-        if !logged_shape {
-            logged_shape = true;
-            let keys: Vec<&String> = detail
-                .as_object()
-                .map(|m| m.keys().collect())
-                .unwrap_or_default();
-            info!(rollcall_id, keys = ?keys, "回填同课历史位置：点名详情的字段");
-        }
-        let Some(course_id) = course_id_of(&detail) else {
-            failed += 1;
-            if written == 0 && failed >= BACKFILL_PROBE {
-                warn!(
-                    failed,
-                    "回填同课历史位置：点名详情里一直找不到 course_id，放弃（不写完成标记）"
-                );
-                return Ok(());
-            }
-            warn!(rollcall_id, "回填同课历史位置：点名详情里没有 course_id");
-            continue;
-        };
-        if !courses.contains(&course_id) {
-            misses += 1;
-            continue;
-        }
-        misses = 0;
+        fetched += 1;
+        let mut ids = Vec::new();
+        collect_ids(&body, &mut ids);
+        ids.sort_unstable();
+        ids.dedup();
         let campus = query_sign_time(qq).and_then(|t| t.campus.clone());
-        let Some(loc) = LOCATIONS
-            .query_in(&raw, campus.as_ref())
-            .and_then(|l| resolve(l.name, &l.region))
-        else {
-            warn!(course_id, rollcall_id, raw = %raw, "回填同课历史位置：地点在位置库里找不到");
-            continue;
-        };
-        record_history(course_id, &loc, 1, chrono::Utc::now().timestamp())?;
-        written += 1;
-        info!(
-            course_id,
-            rollcall_id,
-            location = loc.name,
-            raw = %raw,
-            "回填同课历史位置"
-        );
+        let mut hits: Vec<(i64, String)> = Vec::new();
+        for id in &ids {
+            if let Some(raw) = spots.remove(id) {
+                hits.push((*id, raw));
+            }
+        }
+        matched_total += hits.len();
+        for (rollcall_id, raw) in hits {
+            let Some(loc) = LOCATIONS
+                .query_in(&raw, campus.as_ref())
+                .and_then(|l| resolve(l.name, &l.region))
+            else {
+                warn!(course_id, rollcall_id, raw = %raw, "回填同课历史位置：地点在位置库里找不到");
+                continue;
+            };
+            record_history(course_id, &loc, 1, chrono::Utc::now().timestamp())?;
+            written += 1;
+            info!(
+                course_id,
+                rollcall_id,
+                location = loc.name,
+                raw = %raw,
+                rollcalls = ids.len(),
+                "回填同课历史位置"
+            );
+        }
     }
 
     BACKFILL_DONE.insert(done_key, Arc::new(chrono::Utc::now().timestamp()))?;
     info!(
         requests,
+        fetched,
+        failed,
         users = uses.len(),
         max_per_user = uses.values().max().copied().unwrap_or_default(),
+        matched = matched_total,
         written,
-        failed,
+        unmatched = spots.len(),
         "回填同课历史位置：完成"
     );
     Ok(())
 }
 
-/// 轮到下一位可借会话的同学。
-fn next_user(users: &[i64], bad: &HashSet<i64>, turn: &mut usize) -> Option<i64> {
-    for _ in 0..users.len() {
-        let qq = users[*turn % users.len()];
-        *turn += 1;
-        if !bad.contains(&qq) {
-            return Some(qq);
-        }
-    }
-    None
-}
-
-/// 用这位同学的会话查一场点名的详情（原始 JSON）。
-/// 失败时第一项表示会话本身不可用（恢复登录失败），这位同学之后就不再借了；
-/// 接口报错（比如他不在这门课里，403）只换人，不算会话坏。
+/// 用这位同学的会话查他在这门课的全部点名记录（原始 JSON）。
+/// 失败时第一项表示会话本身不可用（恢复登录或读个人信息失败），这位同学之后就不再借了；
+/// 接口报错（比如 403）只换人，不算会话坏。
 async fn backfill_fetch(
     qq: i64,
-    rollcall_id: i64,
-    sessions: &mut HashMap<i64, SessionClient>,
+    course_id: i64,
+    sessions: &mut HashMap<i64, (SessionClient, i64)>,
 ) -> std::result::Result<Value, (bool, anyhow::Error)> {
-    let client = match sessions.entry(qq) {
+    let (client, uid) = match sessions.entry(qq) {
         Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => e.insert(get_client_or_err_for_id(qq).await.map_err(|e| (true, e))?),
+        Entry::Vacant(e) => {
+            let client = get_client_or_err_for_id(qq).await.map_err(|e| (true, e))?;
+            let uid = ProfileWithoutCache::get_from_client(&client)
+                .await
+                .map_err(|e| (true, e))?
+                .id;
+            e.insert((client, uid))
+        }
     };
     let fetch = async {
         let res = client
-            .get(format!("https://lnt.xmu.edu.cn/api/rollcall/{rollcall_id}"))
+            .get(format!(
+                "https://lnt.xmu.edu.cn/api/course/{course_id}/student/{uid}/rollcalls"
+            ))
             .await?;
         let status = res.status();
         let text = res.text().await?;
@@ -580,13 +576,22 @@ async fn backfill_fetch(
     fetch.await.map_err(|e| (false, e))
 }
 
-/// 点名详情里的 course_id：`course_id` 字段，或者 `course.id`。
-fn course_id_of(v: &Value) -> Option<i64> {
-    v.get("course_id").and_then(Value::as_i64).or_else(|| {
-        v.get("course")
-            .and_then(|c| c.get("id"))
-            .and_then(Value::as_i64)
-    })
+/// 把 JSON 里所有 `rollcall_id` / `id` 整数收集起来（不依赖具体结构，和位置缓存的键取交集就是点名）。
+fn collect_ids(v: &Value, out: &mut Vec<i64>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                if (k == "rollcall_id" || k == "id")
+                    && let Some(id) = val.as_i64()
+                {
+                    out.push(id);
+                }
+                collect_ids(val, out);
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|x| collect_ids(x, out)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -633,24 +638,15 @@ mod tests {
     }
 
     #[test]
-    fn course_id_from_either_shape() {
-        assert_eq!(course_id_of(&serde_json::json!({"course_id": 5})), Some(5));
-        assert_eq!(
-            course_id_of(&serde_json::json!({"course": {"id": 6}})),
-            Some(6)
-        );
-        assert_eq!(course_id_of(&serde_json::json!({"id": 7})), None);
-    }
-
-    #[test]
-    fn next_user_rotates_and_skips_bad() {
-        let users = [1, 2, 3];
-        let bad: HashSet<i64> = [2].into_iter().collect();
-        let mut turn = 0;
-        let got: Vec<i64> = (0..4)
-            .filter_map(|_| next_user(&users, &bad, &mut turn))
-            .collect();
-        assert_eq!(got, vec![1, 3, 1, 3]);
+    fn collect_ids_walks_any_shape() {
+        let v = serde_json::json!({"rollcalls": [
+            {"rollcall_id": 450672, "course_id": 1, "student": {"id": 7}},
+            {"id": 450471, "nested": [{"id": 3}]}
+        ]});
+        let mut ids = Vec::new();
+        collect_ids(&v, &mut ids);
+        ids.sort_unstable();
+        assert_eq!(ids, vec![3, 7, 450471, 450672]);
     }
 
     #[test]

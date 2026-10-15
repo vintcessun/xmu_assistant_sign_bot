@@ -76,10 +76,10 @@ impl CourseIndexInner {
         self.by_course.iter().map(|e| *e.key()).collect()
     }
 
-    /// 索引里所有用户。
-    pub fn users(&self) -> Vec<i64> {
-        self.by_qq.iter().map(|e| *e.key()).collect()
-    }
+    // /// 索引里所有用户。
+    // pub fn users(&self) -> Vec<i64> {
+    //     self.by_qq.iter().map(|e| *e.key()).collect()
+    // }
 
     /// 选了该课且已登录的 qq 列表。
     pub fn qq_of_course(&self, course_id: i64) -> Option<Vec<i64>> {
