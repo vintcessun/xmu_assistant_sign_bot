@@ -5,7 +5,7 @@ use crate::{
         network::SessionClient,
         xmu_service::{
             jw::LocationStore,
-            jw::ScheduleCourseTime,
+            jw::{CourseTime, ScheduleCourseTime},
             lnt::{CourseData, Profile, Rollcalls, StudentRollcalls, rollcalls::RollcallStatus},
             location::Location,
         },
@@ -17,8 +17,8 @@ use crate::{
         course_index::qq_for_course,
         query_sign_time,
         radar_plan::{
-            self, Candidate, Claim, CourseRadarSpot, RADAR_COURSE_HISTORY, RADAR_WAIT, Source,
-            TRUSTED_DISTANCE, build_candidates, by_frequency, campus_fallbacks, resolve,
+            self, Candidate, Claim, RADAR_WAIT, Source, TRUSTED_DISTANCE, build_candidates,
+            by_frequency, campus_fallbacks, describe, history_spots, record_history,
         },
         sign_data::{RadarSign, SignData},
         utils::{generate_uuid, get_ts, string_similarity, uniform},
@@ -391,15 +391,26 @@ impl AutoSignRequest {
         // 同课历史位置：确认签上、且距离在 100 米内（一定在教室附近）才记，下次这门课第一个试它。
         if confirmed && student_distance.is_some_and(|d| d < TRUSTED_DISTANCE) && loc.name != "未知"
         {
-            let spot = CourseRadarSpot {
-                name: loc.name.to_string(),
-                region: loc.region.clone(),
-                at: chrono::Utc::now().timestamp(),
-            };
-            if let Err(e) = RADAR_COURSE_HISTORY.insert(self.course_id, Arc::new(spot)) {
-                warn!(course_id = self.course_id, error = %e, "写同课历史位置失败");
+            match record_history(self.course_id, &loc, 1, chrono::Utc::now().timestamp()) {
+                Ok(()) => info!(
+                    course_id = self.course_id,
+                    activity_id,
+                    location = loc.name,
+                    "记下同课历史位置"
+                ),
+                Err(e) => warn!(course_id = self.course_id, error = %e, "写同课历史位置失败"),
             }
         }
+        info!(
+            qq = self.qq,
+            course_id = self.course_id,
+            activity_id,
+            method = %try_type,
+            location = loc.name,
+            distance = ?student_distance,
+            second_check = ?second_check,
+            "雷达签到成功"
+        );
 
         Ok(AutoSignResponse::radar_success(
             course_info.name.clone(),
@@ -414,19 +425,23 @@ impl AutoSignRequest {
 
     /// 收集这场点名的候选地点：同课历史位置、自己的课表、同学的课表、校区常用楼。
     /// 只读本地数据，外加一次（通常有缓存的）课程信息请求。
-    async fn radar_candidates(&self) -> Result<Vec<Candidate>> {
+    async fn radar_candidates(&self, activity_id: i64) -> Result<Vec<Candidate>> {
         let course_info = CourseData::get_from_client(&self.client, self.course_id).await?;
         let code = course_info.course_code.as_str();
         let own = query_sign_time(self.qq);
 
-        let history: Vec<Arc<Location>> = RADAR_COURSE_HISTORY
-            .get(&self.course_id)
-            .and_then(|s| resolve(&s.name, &s.region))
-            .into_iter()
+        let history_full = history_spots(self.course_id);
+        let history_log: Vec<String> = history_full
+            .iter()
+            .map(|(s, _)| format!("{}x{}", s.name, s.count))
             .collect();
-        let mine: Vec<Arc<Location>> = own
+        let history: Vec<Arc<Location>> = history_full.into_iter().map(|(_, l)| l).collect();
+        let own_entry = own
             .as_deref()
-            .and_then(|t| timetable_location(t, code, Some(&course_info.name)))
+            .and_then(|t| timetable_entry(t, code, Some(&course_info.name)));
+        let own_raw = own_entry.and_then(|x| x.location.location_str.clone());
+        let mine: Vec<Arc<Location>> = own_entry
+            .and_then(|x| x.location.pos.clone().map(Arc::new))
             .into_iter()
             .collect();
         // 同学的课表只按班级代码精确对（BJDM ≡ course_code），不猜名字。
@@ -436,7 +451,10 @@ impl AutoSignRequest {
                 .iter()
                 .filter(|&&qq| qq != self.qq)
                 .filter_map(|&qq| query_sign_time(qq))
-                .filter_map(|t| timetable_location(&t, code, None))
+                .filter_map(|t| {
+                    timetable_entry(&t, code, None)
+                        .and_then(|x| x.location.pos.clone().map(Arc::new))
+                })
                 .collect(),
         );
         let region = own.as_ref().and_then(|t| t.campus.clone()).or_else(|| {
@@ -449,12 +467,26 @@ impl AutoSignRequest {
         });
         let campus = region.map(|r| campus_fallbacks(&r)).unwrap_or_default();
 
-        Ok(build_candidates(vec![
+        let classmate_names: Vec<&str> = theirs.iter().map(|l| l.name).collect();
+        let candidates = build_candidates(vec![
             (Source::History, history),
             (Source::Timetable, mine),
             (Source::Classmate, theirs),
             (Source::Campus, campus),
-        ]))
+        ]);
+        info!(
+            qq = self.qq,
+            activity_id,
+            course_id = self.course_id,
+            course_code = code,
+            history = ?history_log,
+            own_timetable = ?own_raw,
+            classmates = classmates.len(),
+            classmate_locations = ?classmate_names,
+            candidates = %describe(&candidates),
+            "雷达签到：建好本场候选队列"
+        );
+        Ok(candidates)
     }
 
     // async fn radar_triple(&self, activity_id: i64, estimate: GeoPoint) -> Result<AutoSignResponse> {
@@ -532,36 +564,50 @@ impl AutoSignRequest {
             if !cache_tried && SignData::location(activity_id).await.is_some() {
                 cache_tried = true;
                 answers += 1;
+                radar_plan::note_cache_answer(activity_id);
                 match self.radar_cache(activity_id).await {
-                    Ok(r) => return Ok(r),
-                    Err(e) => info!(qq, activity_id, error = %e, "雷达签到：本场缓存位置没签上"),
+                    Ok(r) => {
+                        radar_plan::note_signed(activity_id, qq, "缓存法");
+                        return Ok(r);
+                    }
+                    Err(e) => {
+                        info!(qq, activity_id, course_id = self.course_id, error = %e, "雷达签到：本场缓存位置没签上")
+                    }
                 }
                 continue;
             }
             let candidates = if radar_plan::has_plan(activity_id) {
                 Vec::new()
             } else {
-                self.radar_candidates().await?
+                self.radar_candidates(activity_id).await?
             };
-            match radar_plan::claim(activity_id, qq, move || candidates) {
+            match radar_plan::claim(activity_id, self.course_id, qq, move || candidates) {
                 Claim::Try(index, c) => {
                     answers += 1;
-                    info!(qq, activity_id, index, source = ?c.source, location = c.loc.name, "雷达签到：领到候选地点");
+                    info!(qq, activity_id, course_id = self.course_id, index, source = %c.source.radar_type(), location = c.loc.name, "雷达签到：领到候选地点");
+                    let how = c.source.radar_type().to_string();
                     let loc = Arc::new(LocationStore::from(c.loc));
                     let r = self
                         .radar_inner(activity_id, loc, true, c.source.radar_type())
                         .await;
                     radar_plan::release(activity_id);
                     match r {
-                        Ok(r) => return Ok(r),
+                        Ok(r) => {
+                            radar_plan::note_signed(activity_id, qq, &how);
+                            return Ok(r);
+                        }
                         Err(e) => {
-                            info!(qq, activity_id, index, error = %e, "雷达签到：候选地点没签上")
+                            info!(qq, activity_id, course_id = self.course_id, index, error = %e, "雷达签到：候选地点没签上")
                         }
                     }
                 }
                 // 候选都被别人领走了、还在试：在本地等一会儿他们的结果（不发请求），再看缓存。
                 Claim::Wait if !waited => {
                     waited = true;
+                    info!(
+                        qq,
+                        activity_id, "雷达签到：候选都被别人领走了，等他们的结果"
+                    );
                     let start = std::time::Instant::now();
                     while SignData::location(activity_id).await.is_none()
                         && radar_plan::busy(activity_id)
@@ -570,7 +616,15 @@ impl AutoSignRequest {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
                 }
-                Claim::Wait | Claim::Capped | Claim::Exhausted => break,
+                other => {
+                    let why = match other {
+                        Claim::Capped => "本人领满",
+                        Claim::Exhausted => "候选都试过了",
+                        _ => "等过了还没结果",
+                    };
+                    info!(qq, activity_id, answers, why, "雷达签到：不再领候选");
+                    break;
+                }
             }
         }
         // 发过应答的才回查：报错前学校可能已经记上了。
@@ -589,6 +643,7 @@ impl AutoSignRequest {
                 recorded_distance = ?recorded,
                 "雷达签到：应答都没成功，但服务端回查已签到"
             );
+            radar_plan::note_signed(activity_id, qq, "回查已签到");
             return Ok(AutoSignResponse::radar_rechecked(course_info.name.clone()));
         }
         if radar_plan::done_for(activity_id, qq) {
@@ -597,6 +652,7 @@ impl AutoSignRequest {
                 qq,
                 activity_id, answers, "雷达签到：本场候选地点都试过了，提醒手动指定"
             );
+            radar_plan::note_manual(activity_id, qq);
             return Ok(AutoSignResponse::radar_need_manual(
                 course_info.name.clone(),
             ));
@@ -605,22 +661,21 @@ impl AutoSignRequest {
     }
 }
 
-/// 课表里这门课的上课地点。先按班级代码精确对；给了 `similar_name` 时对不上再按课程名最像的那节。
-fn timetable_location(
-    t: &ScheduleCourseTime,
+/// 课表里这门课的那一节。先按班级代码精确对；给了 `similar_name` 时对不上再按课程名最像的那节。
+fn timetable_entry<'a>(
+    t: &'a ScheduleCourseTime,
     code: &str,
     similar_name: Option<&str>,
-) -> Option<Arc<Location>> {
+) -> Option<&'a CourseTime> {
     let exact = (!code.is_empty())
         .then(|| t.times.iter().find(|x| x.class_code == code))
         .flatten();
-    let time = exact.or_else(|| {
+    exact.or_else(|| {
         let name = similar_name?;
         t.times
             .iter()
             .map(|x| (string_similarity(&x.name, name), x))
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|x| x.1)
-    })?;
-    time.location.pos.clone().map(Arc::new)
+    })
 }

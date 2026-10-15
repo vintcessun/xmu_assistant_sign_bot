@@ -71,6 +71,16 @@ impl CourseIndexInner {
         self.by_course.len()
     }
 
+    /// 索引里所有课程。
+    pub fn course_ids(&self) -> Vec<i64> {
+        self.by_course.iter().map(|e| *e.key()).collect()
+    }
+
+    /// 索引里所有用户。
+    pub fn users(&self) -> Vec<i64> {
+        self.by_qq.iter().map(|e| *e.key()).collect()
+    }
+
     /// 选了该课且已登录的 qq 列表。
     pub fn qq_of_course(&self, course_id: i64) -> Option<Vec<i64>> {
         self.by_course.get(&course_id).map(|v| v.value().clone())
@@ -342,6 +352,7 @@ pub fn spawn_background_tasks() {
     LazyLock::force(&super::time_sign::TIME_SIGN_TASK_RUNNER);
     LazyLock::force(&COURSE_INDEX_TASK);
     super::jpush_watch::spawn_jpush_watch();
+    super::radar_plan::spawn_backfill();
     info!("已在启动时触发定时签到与选课索引后台任务");
 }
 

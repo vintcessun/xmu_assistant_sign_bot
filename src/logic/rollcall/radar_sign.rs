@@ -62,7 +62,9 @@ pub async fn radar_sign(ctx: Context) -> Result<()> {
 
     info!(
         qq,
+        keyword = %keyword,
         location = loc.name,
+        region = loc.region.name(),
         count = pending.len(),
         "手动指定地点雷达签到"
     );
