@@ -55,10 +55,24 @@ impl SignData {
         }
 
         let mut number_code = None;
+        // 拿不到签到码时把每天查到了什么记下来（哪些点名、各自有没有码），好判断是日期、课程还是接口的问题。
+        let mut seen: Vec<String> = Vec::new();
         for date in dates {
             let date = date.format("%Y-%m-%d").to_string();
             match TimetableRollcalls::get_from_client(client, course_id, &date).await {
                 Ok(data) => {
+                    seen.push(format!(
+                        "{date}:[{}]",
+                        data.rollcalls
+                            .iter()
+                            .map(|r| format!(
+                                "{}{}",
+                                r.id,
+                                if r.number_code.is_some() { "+码" } else { "" }
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
                     number_code = data
                         .rollcalls
                         .into_iter()
@@ -81,6 +95,14 @@ impl SignData {
                 .number_code;
         }
 
+        if number_code.is_none() {
+            warn!(
+                course_id,
+                activity_id,
+                ?seen,
+                "拿不到签到码：timetable_rollcalls 和 student_rollcalls 都没给"
+            );
+        }
         let number_data = number_code.ok_or(anyhow!("无法获取签到码"))?;
         let number_data = Arc::new(SmolStr::new(number_data));
         SIGN_NUMBER_DATA.insert(activity_id, number_data.clone())?;
