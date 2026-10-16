@@ -527,7 +527,7 @@ async fn time_sign_task(full: bool) -> Result<()> {
                 return false;
             };
             // 已经登出（没有任何登录凭证）的人不兜底：签不了，还会白白收到一条登录失效提醒。
-            if LOGIN_DATA.get(&qq).is_none() && PWD_DATA.get(&qq).is_none() {
+            if !has_credentials(qq) {
                 return false;
             }
             groups.insert(qq, *group_id);
@@ -775,6 +775,12 @@ async fn warm_up(active: &[i64]) -> (Vec<i64>, HashSet<i64>) {
             WarmDecision::Skip => {
                 cached_bad.insert(qq);
             }
+            // 一点凭证都没有（登出了或从没登录）：恢复必然失败，不发请求也不刷 WARN，
+            // 直接按失败记一轮，登录失效提醒照旧（连续三轮后提醒一次）。
+            WarmDecision::Warm if !has_credentials(qq) => {
+                note_login_failure(qq);
+                cached_bad.insert(qq);
+            }
             WarmDecision::Warm => need_warm.push(qq),
         }
         LAST_ACTIVE.insert(qq, Instant::now());
@@ -826,6 +832,11 @@ enum WarmDecision {
 }
 
 /// 预热决策。抽成纯函数（只读那两张表）方便离线测试；调用方负责随后刷新 `LAST_ACTIVE`。
+/// 有没有任何能用来恢复登录的凭证（lnt 会话或保存的密码）。
+fn has_credentials(qq: i64) -> bool {
+    LOGIN_DATA.get(&qq).is_some() || PWD_DATA.get(&qq).is_some()
+}
+
 fn warm_decision(qq: i64) -> WarmDecision {
     // 距上次活跃超过 SESSION_GAP ＝ 新的时段开始了，必须重新预热。
     let same_window = LAST_ACTIVE
