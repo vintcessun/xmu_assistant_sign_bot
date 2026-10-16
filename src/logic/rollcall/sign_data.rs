@@ -46,11 +46,15 @@ impl SignData {
         }
 
         // student_rollcalls 已不再带 number_code，改从 timetable_rollcalls 按日期查。
-        // 不确定 rollcall_date 按 UTC 还是北京时间算，两天都查。
+        // rollcall_date 按 UTC 日期算：北京时间 8 点前开的点名（比如早八课 7:58 开）落在 UTC 的前一天，
+        // 而此刻（8 点后）的 UTC 日期已经是今天了，所以 UTC 前一天也要查。先查今天，查到就不再多发请求。
         let utc_today = chrono::Utc::now().date_naive();
         let cst_today = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive();
         let mut dates = vec![utc_today];
-        if cst_today != utc_today {
+        if let Some(yesterday) = utc_today.pred_opt() {
+            dates.push(yesterday);
+        }
+        if !dates.contains(&cst_today) {
             dates.push(cst_today);
         }
 
