@@ -104,6 +104,37 @@ const SIGN_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
 /// 仅存于内存：进程重启后清空，重启后首次失效会再提醒一次，符合“提醒一次”的预期。
 static NOTLOGIN_REMINDED: LazyLock<DashSet<i64>> = LazyLock::new(DashSet::new);
 
+/// 连续恢复登录失败几轮才发登录失效提醒。单次失败多半是学校接口抖了一下，下一轮就好了。
+const NOTLOGIN_REMIND_AFTER: u32 = 3;
+/// 两次失败至少隔这么久才算两轮：同一轮里哨兵和签到各失败一次只记一次。
+/// 失败后要等 [`WARM_RETRY`] 才会再试，正常情况下三轮约十几分钟。
+const NOTLOGIN_ROUND_GAP: Duration = Duration::from_secs(60);
+/// `qq -> (连续失败轮数, 上次计数时刻)`。任何一次恢复成功就清掉。仅存于内存，重启后重新计数。
+static NOTLOGIN_STREAK: LazyLock<DashMap<i64, (u32, Instant)>> = LazyLock::new(DashMap::new);
+
+/// 记一次真正发出去的恢复登录失败（不是沿用上次结论的跳过）。
+fn note_login_failure(qq: i64) {
+    let now = Instant::now();
+    WARM_STATE.insert(qq, (now, false));
+    let mut e = NOTLOGIN_STREAK.entry(qq).or_insert((0, now));
+    if e.0 == 0 || e.1.elapsed() >= NOTLOGIN_ROUND_GAP {
+        *e = (e.0 + 1, now);
+    }
+}
+
+/// 会话正常：清掉提醒标记和失败计数。
+fn note_login_ok(qq: i64) {
+    NOTLOGIN_REMINDED.remove(&qq);
+    NOTLOGIN_STREAK.remove(&qq);
+}
+
+/// 连续失败的轮数够不够发提醒。
+fn notlogin_due(qq: i64) -> bool {
+    NOTLOGIN_STREAK
+        .get(&qq)
+        .is_some_and(|e| e.0 >= NOTLOGIN_REMIND_AFTER)
+}
+
 /// `(qq, rollcall_id) -> 记账时刻`。确认签到落地后写入，之后不再为这个人发任何请求。
 static SIGNED_MARK: LazyLock<DashMap<(i64, i64), Instant>> = LazyLock::new(DashMap::new);
 
@@ -660,7 +691,7 @@ impl Gathered {
                 } => (qq, client, rollcalls),
             };
 
-            NOTLOGIN_REMINDED.remove(&qq);
+            note_login_ok(qq);
             if let Some(cs) = courses_of.get(&qq) {
                 self.covered.extend(cs.iter().copied());
             }
@@ -771,11 +802,12 @@ async fn warm_up(active: &[i64]) -> (Vec<i64>, HashSet<i64>) {
     let mut ok = cached_ok;
     let mut bad = cached_bad;
     for (qq, alive) in futures::future::join_all(tasks).await {
-        WARM_STATE.insert(qq, (Instant::now(), alive));
         if alive {
-            NOTLOGIN_REMINDED.remove(&qq);
+            WARM_STATE.insert(qq, (Instant::now(), true));
+            note_login_ok(qq);
             ok.push(qq);
         } else {
+            note_login_failure(qq);
             bad.insert(qq);
         }
     }
@@ -841,7 +873,7 @@ async fn run_scouts(scouts: &[i64]) -> Vec<ScoutOutcome> {
                 Ok(client) => client,
                 Err(e) => {
                     warn!(qq, error = ?e, "哨兵会话恢复失败（会算作登录失效）");
-                    WARM_STATE.insert(qq, (Instant::now(), false));
+                    note_login_failure(qq);
                     return ScoutOutcome::NotLogin { qq };
                 }
             };
@@ -883,7 +915,7 @@ async fn sign_one(qq: i64, rollcall_id: i64) -> SignOutcome {
         Ok(client) => client,
         Err(e) => {
             warn!(qq, error = ?e, "定时签到会话恢复失败（会算作登录失效）");
-            WARM_STATE.insert(qq, (Instant::now(), false));
+            note_login_failure(qq);
             return SignOutcome::NotLogin { qq };
         }
     };
@@ -911,7 +943,7 @@ fn absorb_sign(
         SignOutcome::Done { qq, responses } => (qq, responses),
     };
 
-    NOTLOGIN_REMINDED.remove(&qq);
+    note_login_ok(qq);
     if responses.is_empty() {
         // 这个人的签到列表里根本没有这场签到：索引说他选了这门课，实际没有（退课 / 索引落后）。
         // 之后也不会突然冒出来，直接记账，免得每轮都为他白跑一次会话探测 + 列表查询。
@@ -1007,6 +1039,7 @@ fn prune_caches() {
     WARM_STATE.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
     SCOUT_DUTY.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
     PROGRESS_DUTY.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
+    NOTLOGIN_STREAK.retain(|qq, _| LAST_ACTIVE.contains_key(qq));
 }
 
 async fn send_reports(
@@ -1046,8 +1079,8 @@ async fn send_reports(
     }
 
     for qq in notlogin {
-        // 登录失效：保留课表，仅提醒一次（DashSet::insert 返回 true 表示首次）。
-        if !NOTLOGIN_REMINDED.insert(qq) {
+        // 登录失效：连续失败够轮数才提醒，保留课表，仅提醒一次（DashSet::insert 返回 true 表示首次）。
+        if !notlogin_due(qq) || !NOTLOGIN_REMINDED.insert(qq) {
             continue;
         }
         let Some(group_id) = super::query_sign_group(qq).filter(|_| groups.contains_key(&qq))
@@ -1310,6 +1343,20 @@ mod tests {
         gathered.failed.insert(1);
 
         assert_eq!(pick_backups(&plan, &courses_of, &gathered), vec![2]);
+    }
+
+    #[test]
+    fn notlogin_reminds_only_after_three_rounds() {
+        let qq = -9006;
+        note_login_failure(qq);
+        // 同一轮里再失败一次不算新的一轮。
+        note_login_failure(qq);
+        assert!(!notlogin_due(qq));
+        NOTLOGIN_STREAK.insert(qq, (2, Instant::now() - NOTLOGIN_ROUND_GAP));
+        note_login_failure(qq);
+        assert!(notlogin_due(qq));
+        note_login_ok(qq);
+        assert!(!notlogin_due(qq));
     }
 
     #[test]
