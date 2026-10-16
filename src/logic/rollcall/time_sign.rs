@@ -27,6 +27,7 @@ use crate::api::network::SessionClient;
 use crate::api::xmu_service::lnt::rollcalls::{Rollcall, RollcallStatus};
 use crate::api::xmu_service::lnt::{ProfileWithoutCache, Rollcalls};
 use crate::logic::helper::{get_client_from_cache, get_client_or_err_for_id};
+use crate::logic::login::PWD_DATA;
 use crate::logic::rollcall::auto_sign_data::AutoSignResponse;
 use crate::logic::rollcall::auto_sign_data::auto_sign_response::{
     NumberSign, QRSign, RadarSign, SelfRegistrationSign,
@@ -494,6 +495,10 @@ async fn time_sign_task(full: bool) -> Result<()> {
             let Some(group_id) = TIMETABLE_GROUP.get(&qq) else {
                 return false;
             };
+            // 已经登出（没有任何登录凭证）的人不兜底：签不了，还会白白收到一条登录失效提醒。
+            if LOGIN_DATA.get(&qq).is_none() && PWD_DATA.get(&qq).is_none() {
+                return false;
+            }
             groups.insert(qq, *group_id);
             fallback.push(qq);
             true
@@ -756,7 +761,7 @@ async fn warm_up(active: &[i64]) -> (Vec<i64>, HashSet<i64>) {
             match get_client_or_err_for_id(qq).await {
                 Ok(_) => (qq, true),
                 Err(e) => {
-                    debug!(qq, error = ?e, "时段开始的会话预热失败");
+                    warn!(qq, error = ?e, "时段开始的会话预热失败（会算作登录失效）");
                     (qq, false)
                 }
             }
@@ -835,7 +840,7 @@ async fn run_scouts(scouts: &[i64]) -> Vec<ScoutOutcome> {
             let client = match get_client_or_err_for_id(qq).await {
                 Ok(client) => client,
                 Err(e) => {
-                    debug!(qq, error = ?e, "哨兵会话恢复失败");
+                    warn!(qq, error = ?e, "哨兵会话恢复失败（会算作登录失效）");
                     WARM_STATE.insert(qq, (Instant::now(), false));
                     return ScoutOutcome::NotLogin { qq };
                 }
@@ -877,7 +882,7 @@ async fn sign_one(qq: i64, rollcall_id: i64) -> SignOutcome {
     let client = match get_client_or_err_for_id(qq).await {
         Ok(client) => client,
         Err(e) => {
-            debug!(qq, error = ?e, "定时签到会话恢复失败");
+            warn!(qq, error = ?e, "定时签到会话恢复失败（会算作登录失效）");
             WARM_STATE.insert(qq, (Instant::now(), false));
             return SignOutcome::NotLogin { qq };
         }
@@ -1060,6 +1065,7 @@ async fn send_reports(
                     .build(),
             ),
         };
+        info!(qq, group_id, "发送登录失效提醒");
         trace!(qq = qq, group_id = group_id, params = ?params, "准备发送登录失效提醒");
         tasks.push(send_one(client, params));
     }

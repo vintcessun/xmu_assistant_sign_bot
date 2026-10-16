@@ -36,15 +36,21 @@ pub async fn get_client_or_err_for_id(id: i64) -> Result<SessionClient> {
     let login_lnt = LOGIN_DATA.get(&id).map(|entry| entry.lnt.clone());
     if let Some(lnt) = login_lnt {
         let client = get_session_client(&lnt);
-        if ProfileWithoutCache::get_from_client(&client).await.is_ok() {
-            write_client_cache(id, client.clone(), "recover_lnt");
-            info!(user_id = id, "recover_success_cache_written");
-            return Ok(client);
-        } else {
-            warn!(
-                user_id = id,
-                "recover_failed: lnt 恢复会话失败，尝试密码重登录"
-            );
+        match ProfileWithoutCache::get_from_client(&client).await {
+            Ok(_) => {
+                write_client_cache(id, client.clone(), "recover_lnt");
+                info!(user_id = id, "recover_success_cache_written");
+                return Ok(client);
+            }
+            Err(e) => {
+                // 带上原因：会话真过期和网络抖动 / 学校接口报错要分得开，后者会变成误报的登录失效提醒。
+                warn!(
+                    user_id = id,
+                    error = ?e,
+                    has_pwd = PWD_DATA.get(&id).is_some(),
+                    "recover_failed: lnt 恢复会话失败，尝试密码重登录"
+                );
+            }
         }
     }
     let login_credential = PWD_DATA
@@ -65,7 +71,11 @@ pub async fn get_client_or_err_for_id(id: i64) -> Result<SessionClient> {
             }
         }
     }
-    warn!(user_id = id, "recover_failed: 无可用登录凭证");
+    warn!(
+        user_id = id,
+        has_lnt = LOGIN_DATA.get(&id).is_some(),
+        "recover_failed: 无可用登录凭证"
+    );
     Err(anyhow!("未登录"))
 }
 
