@@ -91,6 +91,24 @@ impl CourseIndexInner {
         self.by_qq.get(&qq).map(|v| v.value().clone())
     }
 
+    /// 该用户的选课连同班级代码，供重建时给拉失败的人沿用。
+    fn coded_courses_of(&self, qq: i64) -> Option<Vec<(i64, Arc<str>)>> {
+        let ids = self.courses_of_qq(qq)?;
+        Some(
+            ids.into_iter()
+                .map(|id| {
+                    let code = self
+                        .by_code
+                        .iter()
+                        .find(|e| *e.value() == id)
+                        .map(|e| e.key().clone())
+                        .unwrap_or_else(|| Arc::from(""));
+                    (id, code)
+                })
+                .collect(),
+        )
+    }
+
     /// 教务班级代码 -> lnt course_id。
     pub fn id_of_class_code(&self, code: &str) -> Option<i64> {
         self.by_code.get(code).map(|v| *v.value())
@@ -103,7 +121,9 @@ impl CourseIndexInner {
         self.detach(qq);
         for (id, code) in &courses {
             self.by_course.entry(*id).or_default().push(qq);
-            self.by_code.insert(code.clone(), *id);
+            if !code.is_empty() {
+                self.by_code.insert(code.clone(), *id);
+            }
         }
         self.by_qq
             .insert(qq, courses.into_iter().map(|(id, _)| id).collect());
@@ -244,10 +264,10 @@ impl TimeTask for CourseIndexTask {
                     tokio::time::sleep(Duration::from_secs(uniform(0..spread))).await;
                 }
                 match MyCourses::get(&lnt).await {
-                    Ok(resp) => Some((qq, resp.courses)),
+                    Ok(resp) => Ok((qq, resp.courses)),
                     Err(e) => {
-                        debug!(qq, error = ?e, "拉取 my-courses 失败，跳过该用户");
-                        None
+                        debug!(qq, error = ?e, "拉取 my-courses 失败，沿用上一轮的选课");
+                        Err(qq)
                     }
                 }
             });
@@ -255,7 +275,14 @@ impl TimeTask for CourseIndexTask {
 
         let results = futures::future::join_all(tasks).await;
 
-        let mut fetched: Vec<(i64, Vec<Course>)> = results.into_iter().flatten().collect();
+        let mut failed_qq: Vec<i64> = Vec::new();
+        let mut fetched: Vec<(i64, Vec<Course>)> = Vec::with_capacity(results.len());
+        for r in results {
+            match r {
+                Ok(v) => fetched.push(v),
+                Err(qq) => failed_qq.push(qq),
+            }
+        }
         let raw_total: usize = fetched.iter().map(|(_, c)| c.len()).sum();
         let semester = keep_current_semester(&mut fetched);
         // 顺手把学期第一天推算出来。这里天然就是"挑会话没过期的那些人"——
@@ -265,6 +292,20 @@ impl TimeTask for CourseIndexTask {
         let index = CourseIndexInner::new();
         for (qq, courses) in fetched {
             index.set_user(qq, courses.into_iter().map(coded).collect());
+        }
+        // 拉失败的人（多半是存着的会话过期了）沿用上一轮的选课，而不是从索引里消失：
+        // 消失的话同课同学发现签到时不会替他签，要等下次重建或他自己发 /signtime 才回来。
+        let mut kept = 0usize;
+        if let Some(prev) = COURSE_INDEX_TASK.peek() {
+            for &qq in &failed_qq {
+                if index.courses_of_qq(qq).is_some() {
+                    continue;
+                }
+                if let Some(old) = prev.coded_courses_of(qq) {
+                    index.set_user(qq, old);
+                    kept += 1;
+                }
+            }
         }
 
         // 刻意不因“一个都没拉到”而报错：TaskRunner 的失败重试是 5 秒一轮且没有上限，
@@ -282,6 +323,8 @@ impl TimeTask for CourseIndexTask {
             users = index.user_count(),
             courses = index.course_count(),
             raw_courses = raw_total,
+            failed = failed_qq.len(),
+            kept,
             semester,
             semester_start = semester_start.map(|d| d.to_string()),
             "选课索引刷新完成（只保留当前学期）"
@@ -582,6 +625,17 @@ mod tests {
         assert_eq!(index.qq_of_course(10), None);
         assert_eq!(index.qq_of_course(20), Some(vec![2]));
         assert_eq!(index.user_count(), 1);
+    }
+
+    #[test]
+    fn coded_courses_round_trip() {
+        let idx = CourseIndexInner::new();
+        idx.set_user(1, vec![(10, Arc::from("A")), (11, Arc::from(""))]);
+        let mut got = idx.coded_courses_of(1).unwrap();
+        got.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(got, vec![(10, Arc::from("A")), (11, Arc::from(""))]);
+        assert_eq!(idx.id_of_class_code(""), None);
+        assert!(idx.coded_courses_of(2).is_none());
     }
 
     #[test]

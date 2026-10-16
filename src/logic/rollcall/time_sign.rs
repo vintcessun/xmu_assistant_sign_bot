@@ -31,7 +31,7 @@ use crate::logic::rollcall::auto_sign_data::AutoSignResponse;
 use crate::logic::rollcall::auto_sign_data::auto_sign_response::{
     NumberSign, QRSign, RadarSign, SelfRegistrationSign,
 };
-use crate::logic::rollcall::course_index::{current_index, spawn_upsert};
+use crate::logic::rollcall::course_index::{CourseIndex, current_index, spawn_upsert};
 use crate::logic::rollcall::data::LOGIN_DATA;
 use crate::logic::rollcall::data::TIMETABLE_GROUP;
 use crate::logic::rollcall::jpush_watch::PushKind;
@@ -45,7 +45,7 @@ use crate::{
     },
     logic::rollcall::{
         time::{TIME_SIGN_TASK, class_codes_in_session_now},
-        timetable::all_timetable_users,
+        timetable::{all_timetable_users, query_sign_time},
         utils::uniform,
     },
 };
@@ -470,7 +470,34 @@ async fn time_sign_task(full: bool) -> Result<()> {
         if !targets.contains(&found.scout) {
             targets.push(found.scout);
         }
-        targets.retain(|qq| active_set.contains(qq) && !is_signed(*qq, rollcall_id));
+        // 兜底：课表里有这门课的人（按班级代码对上，不看上课时间）也一起签。
+        // 索引可能暂时缺人（定时重建时他的会话刚好过期，就被整个跳过了），
+        // 教务课表的时间也可能没跟上调课；只要课表里有这门课、别人都签了（下面的人数阈值），
+        // 就别因为这些空档漏掉他。
+        if let Some(idx) = &index {
+            for qq in all_timetable_users() {
+                if !targets.contains(&qq) && timetable_has_course(qq, idx, found.course_id) {
+                    targets.push(qq);
+                }
+            }
+        }
+        // 不在蹲守时段里的人只要登记过播报群也照签（课表时间可能不准），
+        // 他们没走过本轮的会话预热，签的时候各自恢复登录。
+        let mut fallback: Vec<i64> = Vec::new();
+        targets.retain(|&qq| {
+            if is_signed(qq, rollcall_id) {
+                return false;
+            }
+            if active_set.contains(&qq) {
+                return true;
+            }
+            let Some(group_id) = TIMETABLE_GROUP.get(&qq) else {
+                return false;
+            };
+            groups.insert(qq, *group_id);
+            fallback.push(qq);
+            true
+        });
         if targets.is_empty() {
             end_hot(rollcall_id, "需要签的人都签完了");
             continue;
@@ -504,6 +531,15 @@ async fn time_sign_task(full: bool) -> Result<()> {
             note_threshold_reached(rollcall_id, since, sign_num, student_num);
         }
         trace!(rollcall_id, targets = targets.len(), "准备派发定时签到");
+        fallback.retain(|qq| targets.contains(qq));
+        if !fallback.is_empty() {
+            info!(
+                rollcall_id,
+                course_id = found.course_id,
+                ?fallback,
+                "定时签到兜底：这些人此刻不在蹲守时段，但选了这门课或课表里有它，一起签"
+            );
+        }
         let tried_at = Instant::now();
         for &qq in &targets {
             SIGN_TRIED.insert((qq, rollcall_id), tried_at);
@@ -565,6 +601,15 @@ async fn time_sign_task(full: bool) -> Result<()> {
     send_reports(reports, notlogin, &groups).await;
 
     Ok(())
+}
+
+/// 这个人的课表里有没有这门课（按班级代码落到 course_id，不看上课时间）。
+fn timetable_has_course(qq: i64, idx: &CourseIndex, course_id: i64) -> bool {
+    query_sign_time(qq).is_some_and(|t| {
+        t.times.iter().any(|c| {
+            !c.class_code.is_empty() && idx.id_of_class_code(&c.class_code) == Some(course_id)
+        })
+    })
 }
 
 /// 加速中的签到第一次过阈值时记一笔：推送后多久人数才够，是评估 1 分钟签到的关键数据。

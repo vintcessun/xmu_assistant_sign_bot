@@ -42,6 +42,11 @@ impl<T: TimeTask> TaskRunner<T> {
         Ok(val)
     }
 
+    /// 只看当前已有的结果，不触发运行（任务自己在 `run` 里想参考上一轮结果时用，免得递归）。
+    pub fn peek(&self) -> Option<T::Output> {
+        self.value.load().as_ref().clone()
+    }
+
     pub async fn force_update(&self) -> Result<T::Output> {
         let new_val = self.task.run().await?;
         self.value.store(Arc::new(Some(new_val.clone())));
