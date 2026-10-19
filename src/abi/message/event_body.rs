@@ -162,6 +162,8 @@ pub mod notice {
         GroupMsgEmojiLike(GroupMsgEmojiLike),
         Notify(Notify),
         GroupCard(GroupCard),
+        /// 群精华消息设置/取消。
+        Essence(Essence),
     }
 
     impl MessageType for Notice {
@@ -184,9 +186,15 @@ pub mod notice {
                     Notify::LuckyKing(lucky_king) => Target::Group(lucky_king.group_id),
                     Notify::Honor(honor) => Target::Group(honor.group_id),
                     Notify::Title(title) => Target::Group(title.group_id),
+                    Notify::InputStatus(s) => match s.group_id {
+                        Some(group_id) if group_id != 0 => Target::Group(group_id),
+                        _ => Target::Private(s.user_id),
+                    },
+                    Notify::GroupName(g) => Target::Group(g.group_id),
                 },
                 Notice::GroupMsgEmojiLike(g) => Target::Group(g.group_id),
                 Notice::GroupCard(g) => Target::Group(g.group_id),
+                Notice::Essence(g) => Target::Group(g.group_id),
             }
         }
 
@@ -273,6 +281,18 @@ pub mod notice {
                         card: None,
                         role: None,
                     },
+                    Notify::InputStatus(s) => Sender {
+                        nickname: None,
+                        user_id: Some(s.user_id),
+                        card: None,
+                        role: None,
+                    },
+                    Notify::GroupName(g) => Sender {
+                        nickname: None,
+                        user_id: Some(g.user_id),
+                        card: None,
+                        role: None,
+                    },
                 },
                 Notice::GroupMsgEmojiLike(g) => Sender {
                     nickname: None,
@@ -283,6 +303,12 @@ pub mod notice {
                 Notice::GroupCard(g) => Sender {
                     nickname: None,
                     user_id: Some(g.user_id),
+                    card: None,
+                    role: None,
+                },
+                Notice::Essence(g) => Sender {
+                    nickname: None,
+                    user_id: g.operator_id,
                     card: None,
                     role: None,
                 },
@@ -321,6 +347,8 @@ pub mod notice {
         Leave,
         Kick,
         KickMe,
+        /// 群被解散。
+        Disband,
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -417,6 +445,10 @@ pub mod notice {
         LuckyKing(notify::LuckyKing),
         Honor(notify::Honor),
         Title(notify::Title),
+        /// 对方正在输入（私聊里的输入状态提示）。
+        InputStatus(notify::InputStatus),
+        /// 群名被修改。
+        GroupName(notify::GroupName),
     }
 
     mod notify {
@@ -467,6 +499,30 @@ pub mod notice {
             pub user_id: i64,
             pub title: String,
         }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct InputStatus {
+            pub time: i64,
+            pub self_id: i64,
+            pub user_id: i64,
+            /// 私聊时 NapCat 给 0 或者不给。
+            #[serde(default)]
+            pub group_id: Option<i64>,
+            #[serde(default)]
+            pub status_text: String,
+            #[serde(default)]
+            pub event_type: i64,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct GroupName {
+            pub time: i64,
+            pub self_id: i64,
+            pub group_id: i64,
+            pub user_id: i64,
+            #[serde(default)]
+            pub name_new: String,
+        }
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -477,6 +533,22 @@ pub mod notice {
         pub user_id: i64,
         pub card_new: String,
         pub card_old: String,
+    }
+
+    #[derive(Serialize, Deserialize, Debug)]
+    pub struct Essence {
+        pub time: i64,
+        pub self_id: i64,
+        pub group_id: i64,
+        /// `add` / `delete`；按字符串收，免得再冒出新值又整条解析失败。
+        #[serde(default)]
+        pub sub_type: String,
+        #[serde(default)]
+        pub message_id: Option<i64>,
+        #[serde(default)]
+        pub sender_id: Option<i64>,
+        #[serde(default)]
+        pub operator_id: Option<i64>,
     }
 }
 
@@ -661,5 +733,30 @@ pub mod message_sent {
         pub message_format: MessageFormat,
         pub raw_message: String,
         pub font: i64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> Event {
+        serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}"))
+    }
+
+    #[test]
+    fn napcat_events_seen_in_production_parse() {
+        parse(
+            r#"{"time":1,"self_id":2,"post_type":"notice","notice_type":"notify","sub_type":"input_status","status_text":"对方正在输入...","event_type":1,"user_id":3,"group_id":0}"#,
+        );
+        parse(
+            r#"{"time":1,"self_id":2,"post_type":"notice","notice_type":"notify","sub_type":"group_name","group_id":4,"user_id":3,"name_new":"新群名"}"#,
+        );
+        parse(
+            r#"{"time":1,"self_id":2,"post_type":"notice","notice_type":"essence","sub_type":"add","group_id":4,"message_id":5,"sender_id":3,"operator_id":6}"#,
+        );
+        parse(
+            r#"{"time":1,"self_id":2,"post_type":"notice","notice_type":"group_decrease","sub_type":"disband","group_id":4,"operator_id":6,"user_id":3}"#,
+        );
     }
 }

@@ -27,6 +27,8 @@ pub enum SegmentReceive {
     Xml(xml::DataReceive),
     Json(json::DataReceive),
     File(Box<file::DataReceive>),
+    /// QQ 新版客户端发的 Markdown 消息；不认识这个类型时整条消息都会解析失败、被丢掉。
+    Markdown(markdown::DataReceive),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -136,6 +138,13 @@ impl MessageReceive {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn markdown_segment_parses() {
+        let seg: SegmentReceive =
+            serde_json::from_str(r#"{"type":"markdown","data":{"content":"**hi**"}}"#).unwrap();
+        assert!(matches!(seg, SegmentReceive::Markdown(m) if m.content == "**hi**"));
+    }
 
     #[test]
     fn test_size() {
@@ -619,6 +628,16 @@ pub mod json {
     #[derive(Serialize, Deserialize, Debug, Clone)]
     pub struct DataReceive {
         pub data: String,
+    }
+}
+
+pub mod markdown {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, Debug, Clone)]
+    pub struct DataReceive {
+        #[serde(default)]
+        pub content: String,
     }
 }
 

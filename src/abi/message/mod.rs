@@ -144,6 +144,12 @@ fn receive_seq_to_send_seq(seq: &SegmentReceive) -> SegmentSend {
                 data: p.data.clone(),
             })
         }
+        SegmentReceive::Markdown(p) => {
+            trace!(content = ?p.content, "转换消息段: Markdown（按文本发出）");
+            SegmentSend::Text(message_body::text::DataSend {
+                text: p.content.clone(),
+            })
+        }
         SegmentReceive::File(p) => {
             trace!(url = ?p.url, "转换消息段: 文件 File");
             SegmentSend::File(message_body::file::DataSend {
