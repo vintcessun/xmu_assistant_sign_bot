@@ -166,6 +166,18 @@ pub async fn qr_sign_request(data: &str) -> Result<Vec<QrSignResponse>> {
         err_count,
         "二维码推送批次统计"
     );
+    // success_count 只表示学校回了包，里面可能是「二维码已过期」「签到已结束」；
+    // 逐人记下结果，事后才能核实这场谁真的签上了。
+    let outcomes: Vec<(i64, String)> = result
+        .iter()
+        .map(|r| (r.qq, r.response.to_string()))
+        .collect();
+    info!(
+        rollcall_id = parsed.rollcall_id,
+        course_id = parsed.course_id,
+        ?outcomes,
+        "二维码推送逐人结果"
+    );
 
     if err_count > 0 {
         warn!(
