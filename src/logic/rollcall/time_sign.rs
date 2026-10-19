@@ -173,6 +173,9 @@ static WARM_STATE: LazyLock<DashMap<i64, (Instant, bool)>> = LazyLock::new(DashM
 /// `(qq, rollcall_id) -> 上次派他去签的时刻`，配合 [`SIGN_RETRY_COOLDOWN`]。
 static SIGN_TRIED: LazyLock<DashMap<(i64, i64), Instant>> = LazyLock::new(DashMap::new);
 
+/// 已经记过「人数还不够，先等」的点名 -> 第一次记的时刻，同一场只记一次。
+static BELOW_THRESHOLD_LOGGED: LazyLock<DashMap<i64, Instant>> = LazyLock::new(DashMap::new);
+
 /// 一场正在加速的签到。
 struct Hot {
     course_id: i64,
@@ -557,6 +560,18 @@ async fn time_sign_task(full: bool) -> Result<()> {
             continue;
         };
         if sign_num < student_num * SIGN_THRESHOLD_PERCENT / 100 {
+            // 每场只记第一次：之后一直没有「定时签到派发」就说明这场始终没到阈值。
+            if !BELOW_THRESHOLD_LOGGED.contains_key(&rollcall_id) {
+                BELOW_THRESHOLD_LOGGED.insert(rollcall_id, Instant::now());
+                info!(
+                    rollcall_id,
+                    course_id = found.course_id,
+                    sign_num,
+                    student_num,
+                    targets = ?targets,
+                    "定时签到：签到人数还不够，先等"
+                );
+            }
             trace!(
                 rollcall_id,
                 sign_num, student_num, "签到人数还不够，本轮不动手"
@@ -576,6 +591,14 @@ async fn time_sign_task(full: bool) -> Result<()> {
                 "定时签到兜底：这些人此刻不在蹲守时段，但选了这门课或课表里有它，一起签"
             );
         }
+        info!(
+            rollcall_id,
+            course_id = found.course_id,
+            sign_num,
+            student_num,
+            targets = ?targets,
+            "定时签到派发"
+        );
         let tried_at = Instant::now();
         for &qq in &targets {
             SIGN_TRIED.insert((qq, rollcall_id), tried_at);
@@ -1035,6 +1058,7 @@ fn prune_caches() {
     PROGRESS_CACHE.retain(|_, v| v.0.elapsed() < PROGRESS_TTL);
     HEAL_TRIED.retain(|_, at| at.elapsed() < HEAL_COOLDOWN);
     SIGN_TRIED.retain(|_, at| at.elapsed() < SIGN_RETRY_COOLDOWN);
+    BELOW_THRESHOLD_LOGGED.retain(|_, at| at.elapsed() < SIGNED_MARK_TTL);
     super::radar_plan::prune();
     let expired: Vec<i64> = HOT
         .iter()
