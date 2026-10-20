@@ -176,6 +176,20 @@ static SIGN_TRIED: LazyLock<DashMap<(i64, i64), Instant>> = LazyLock::new(DashMa
 /// 已经记过「人数还不够，先等」的点名 -> 第一次记的时刻，同一场只记一次。
 static BELOW_THRESHOLD_LOGGED: LazyLock<DashMap<i64, Instant>> = LazyLock::new(DashMap::new);
 
+/// 还在「先等」、没派发过的点名，只用来在它结束时记一笔最后的人数。
+struct Waiting {
+    course_id: i64,
+    since: Instant,
+    sign_num: usize,
+    student_num: usize,
+}
+
+/// `rollcall_id -> 最近一次查到的进度`；派发即移除。
+static WAITING: LazyLock<DashMap<i64, Waiting>> = LazyLock::new(DashMap::new);
+
+/// 先等超过这么久还没派发、也没看到它结束，就记一笔后不再跟踪。
+const WAITING_GIVE_UP: Duration = Duration::from_secs(30 * 60);
+
 /// 一场正在加速的签到。
 struct Hot {
     course_id: i64,
@@ -448,6 +462,28 @@ async fn time_sign_task(full: bool) -> Result<()> {
         for id in closed {
             end_hot(id, "签到列表里已经没有了");
         }
+
+        // 先等过的场次结束了却一直没派发：记下最后的人数，事后才分得清是老师关得早
+        // （没几个人签），还是我们该签没签。
+        let ended: Vec<i64> = WAITING
+            .iter()
+            .filter(|e| {
+                gathered.covered.contains(&e.course_id) && !gathered.found.contains_key(e.key())
+            })
+            .map(|e| *e.key())
+            .collect();
+        for id in ended {
+            if let Some((_, w)) = WAITING.remove(&id) {
+                info!(
+                    rollcall_id = id,
+                    course_id = w.course_id,
+                    last_sign_num = w.sign_num,
+                    student_num = w.student_num,
+                    waited_secs = w.since.elapsed().as_secs(),
+                    "定时签到：先等的这场已经结束，始终没到阈值"
+                );
+            }
+        }
     }
 
     let active_set: HashSet<i64> = active.iter().copied().collect();
@@ -572,6 +608,18 @@ async fn time_sign_task(full: bool) -> Result<()> {
                     "定时签到：签到人数还不够，先等"
                 );
             }
+            WAITING
+                .entry(rollcall_id)
+                .and_modify(|w| {
+                    w.sign_num = sign_num;
+                    w.student_num = student_num;
+                })
+                .or_insert(Waiting {
+                    course_id: found.course_id,
+                    since: Instant::now(),
+                    sign_num,
+                    student_num,
+                });
             trace!(
                 rollcall_id,
                 sign_num, student_num, "签到人数还不够，本轮不动手"
@@ -582,6 +630,7 @@ async fn time_sign_task(full: bool) -> Result<()> {
             note_threshold_reached(rollcall_id, since, sign_num, student_num);
         }
         trace!(rollcall_id, targets = targets.len(), "准备派发定时签到");
+        WAITING.remove(&rollcall_id);
         fallback.retain(|qq| targets.contains(qq));
         if !fallback.is_empty() {
             info!(
@@ -1059,6 +1108,20 @@ fn prune_caches() {
     HEAL_TRIED.retain(|_, at| at.elapsed() < HEAL_COOLDOWN);
     SIGN_TRIED.retain(|_, at| at.elapsed() < SIGN_RETRY_COOLDOWN);
     BELOW_THRESHOLD_LOGGED.retain(|_, at| at.elapsed() < SIGNED_MARK_TTL);
+    WAITING.retain(|&rollcall_id, w| {
+        if w.since.elapsed() < WAITING_GIVE_UP {
+            return true;
+        }
+        info!(
+            rollcall_id,
+            course_id = w.course_id,
+            last_sign_num = w.sign_num,
+            student_num = w.student_num,
+            waited_secs = w.since.elapsed().as_secs(),
+            "定时签到：先等的这场半小时没到阈值，也没看到结束（可能这门课没人在盯了），不再跟踪"
+        );
+        false
+    });
     super::radar_plan::prune();
     let expired: Vec<i64> = HOT
         .iter()
