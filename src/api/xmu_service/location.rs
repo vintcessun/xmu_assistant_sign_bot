@@ -493,6 +493,9 @@ pub static LOCATIONS: LazyLock<LocationService> = LazyLock::new(|| {
         Location::new(Region::ZhangZhou, "图书馆", 118.04778, 24.366926),
         Location::new(Region::ZhangZhou, "幼儿园", 118.04793, 24.358097),
         Location::new(Region::ZhangZhou, "游泳馆", 118.04832, 24.373909),
+        // 用户 2026-10-22 实测（GCJ-02，高德取点）。教务写作「学生公寓教学楼104」，对不上上面的
+        // 「曾厝垵学生公寓教学楼」；放在最后，不挪动已有地点的下标，也不抢那条更长的名字。
+        Location::new(Region::SiMing, "学生公寓教学楼", 118.116_19, 24.438_784),
     ])
 });
 
@@ -682,6 +685,18 @@ mod tests {
         // 实测的点排在最前。
         assert_eq!(LOCATIONS.query("学武楼C201").unwrap().name, "学武");
         assert_eq!(LOCATIONS.get(0).unwrap().name, "学武");
+        let sm = Some(&Region::SiMing);
+        assert_eq!(
+            LOCATIONS.query_in("学生公寓教学楼104", sm).unwrap().name,
+            "学生公寓教学楼"
+        );
+        assert_eq!(
+            LOCATIONS
+                .query_in("曾厝垵学生公寓教学楼104", sm)
+                .unwrap()
+                .name,
+            "曾厝垵学生公寓教学楼"
+        );
     }
 
     #[test]
