@@ -7,9 +7,7 @@ use tracing::{info, warn};
 
 //NOTICE: 学期第一天。它决定"今天是第几周"，错了整天的课都会对不上，是签到功能的命脉。
 //
-//这个常量现在只是**兜底**：正常情况下由 [`set_semester_start`] 在启动后用
-//lnt `my-courses` 里的 `start_date` 自动推算出来覆盖掉（见 course_index），
-//所以换学期不再需要手改这里。推算不出来（全员会话过期 / 字段没了）才回落到它。
+// 优先使用校历的当前学期教学周一，其次使用 LNT 推算值，最后使用此常量。
 static FALLBACK_START_DATE: NaiveDate = NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
 
 /// 运行时推算出来的学期第一天；未推算出来时为空，取值回落到 [`FALLBACK_START_DATE`]。
@@ -17,11 +15,15 @@ static SEMESTER_START: LazyLock<ArcSwapOption<NaiveDate>> = LazyLock::new(ArcSwa
 
 /// 当前生效的学期第一天。
 pub fn semester_start() -> NaiveDate {
-    SEMESTER_START
-        .load()
-        .as_ref()
-        .map(|d| **d)
-        .unwrap_or(FALLBACK_START_DATE)
+    let inferred = SEMESTER_START.load();
+    select_semester_start(
+        crate::api::xmu_service::calendar::semester_monday_on(today_date()),
+        inferred.as_ref().map(|d| **d),
+    )
+}
+
+fn select_semester_start(calendar: Option<NaiveDate>, inferred: Option<NaiveDate>) -> NaiveDate {
+    calendar.or(inferred).unwrap_or(FALLBACK_START_DATE)
 }
 
 /// 用推算出来的学期第一天覆盖兜底值。
@@ -48,7 +50,7 @@ pub fn set_semester_start(date: NaiveDate) -> Option<NaiveDate> {
         info!(
             semester_start = %monday,
             previous = %previous,
-            "学期第一天已更新（由 lnt 开课日期自动推算）"
+            "LNT 学期起始候选已更新（校历优先）"
         );
     }
     Some(monday)
@@ -87,6 +89,48 @@ pub fn get_today() -> (i32, Weekday) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_precedes_lnt_and_fallback() {
+        use crate::api::xmu_service::calendar::{Calendar, fallback_calendar};
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let cal = fallback_calendar();
+        let monday = date(2026, 9, 7);
+        let lnt = date(2026, 8, 31);
+        for day in [date(2026, 9, 6), monday, date(2026, 9, 14)] {
+            assert_eq!(
+                select_semester_start(cal.semester_monday_on(day), Some(lnt)),
+                monday
+            );
+        }
+        assert_eq!(get_week_number(monday, monday), (1, Weekday::Monday));
+        assert_eq!(
+            get_week_number(monday, date(2026, 9, 14)),
+            (2, Weekday::Monday)
+        );
+        // 周一习概、周二数据结构实验、周三汇编实验的单双周均按第 8 周判断。
+        for (day, weekday) in [
+            (26, Weekday::Monday),
+            (27, Weekday::Tuesday),
+            (28, Weekday::Wednesday),
+        ] {
+            assert_eq!(get_week_number(monday, date(2026, 10, day)), (8, weekday));
+        }
+        assert_eq!(
+            cal.semester_monday_on(date(2027, 2, 15)),
+            Some(date(2027, 2, 15))
+        );
+        assert_eq!(
+            cal.semester_monday_on(date(2027, 6, 14)),
+            Some(date(2027, 6, 14))
+        );
+        assert_eq!(cal.semester_monday_on(date(2027, 1, 20)), None);
+        assert_eq!(
+            select_semester_start(Calendar::default().semester_monday_on(monday), Some(lnt)),
+            lnt
+        );
+        assert_eq!(select_semester_start(None, None), FALLBACK_START_DATE);
+    }
 
     #[test]
     fn test_get_week_number() {

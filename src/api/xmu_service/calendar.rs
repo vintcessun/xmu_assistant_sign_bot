@@ -45,7 +45,7 @@ use crate::api::scheduler::{TaskRunner, TimeTask};
 use anyhow::{Result, anyhow, bail};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate, Weekday};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -124,6 +124,32 @@ impl AcademicYear {
     /// `num_days_from_monday()` 往前对齐整整一周（2026-9-6 会变成 2026-8-31），必须用这个。
     pub fn teaching_monday(&self) -> Option<NaiveDate> {
         Some(self.first.as_ref()?.span.start + chrono::Duration::days(1))
+    }
+}
+
+impl Calendar {
+    /// 只在日期落在明确的学期内时采用校历，避免假期或占位年份误选旧学期。
+    /// 校历学期从周日开始，教学周从次日周一开始。异常或重叠数据不猜。
+    pub fn semester_monday_on(&self, date: NaiveDate) -> Option<NaiveDate> {
+        let mut matches = self
+            .years
+            .iter()
+            .flat_map(|year| {
+                [
+                    year.first.map(|t| t.span),
+                    year.second.map(|t| t.span),
+                    year.third,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .filter(|span| span.contains(date));
+        let span = matches.next()?;
+        if matches.next().is_some() || span.start.weekday() != Weekday::Sun {
+            return None;
+        }
+        let monday = span.start.succ_opt()?;
+        (monday <= span.end).then_some(monday)
     }
 }
 
@@ -420,6 +446,13 @@ static LIVE: LazyLock<ArcSwapOption<Calendar>> = LazyLock::new(ArcSwapOption::em
 /// 当前生效的校历。
 pub fn current() -> Arc<Calendar> {
     LIVE.load_full().unwrap_or_else(|| FALLBACK.clone())
+}
+
+/// 优先采用线上校历；线上缺少当前学期时仍可使用手抄表。
+pub fn semester_monday_on(date: NaiveDate) -> Option<NaiveDate> {
+    current()
+        .semester_monday_on(date)
+        .or_else(|| FALLBACK.semester_monday_on(date))
 }
 
 pub fn day_kind(date: NaiveDate) -> DayKind {

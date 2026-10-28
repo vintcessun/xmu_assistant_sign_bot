@@ -326,7 +326,8 @@ impl TimeTask for CourseIndexTask {
             failed = failed_qq.len(),
             kept,
             semester,
-            semester_start = semester_start.map(|d| d.to_string()),
+            lnt_start_candidate = semester_start.map(|d| d.to_string()),
+            semester_start = %crate::api::xmu_service::time::semester_start(),
             "选课索引刷新完成（只保留当前学期）"
         );
         Ok(Arc::new(index))
