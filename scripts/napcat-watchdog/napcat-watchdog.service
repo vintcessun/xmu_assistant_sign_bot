@@ -1,0 +1,17 @@
+[Unit]
+Description=Bounded NapCat QQ health and X display watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /root/bot/stats/napcat_watchdog.py --recover
+TimeoutStartSec=90
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/napcat-watchdog
+StateDirectory=napcat-watchdog
+StandardOutput=journal
+StandardError=journal

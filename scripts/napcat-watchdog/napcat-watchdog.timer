@@ -1,0 +1,11 @@
+[Unit]
+Description=Check NapCat QQ health every 30 seconds
+
+[Timer]
+OnBootSec=150
+OnUnitInactiveSec=30
+AccuracySec=1
+Unit=napcat-watchdog.service
+
+[Install]
+WantedBy=timers.target
