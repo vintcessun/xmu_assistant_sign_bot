@@ -10,13 +10,12 @@ use crate::abi::{
     echo::{Echo, echo_send_result},
     message::{Event, Params, api},
     network::BotClient,
-    websocket::BotHandler,
+    websocket::{BotHandler, Transport},
 };
 
 #[derive(Debug)]
 pub struct NapcatAdapter {
-    event_sender: OnceCell<mpsc::UnboundedSender<String>>,
-    api_sender: OnceCell<mpsc::UnboundedSender<String>>,
+    transport: OnceCell<Transport>,
     handler: mpsc::UnboundedSender<Event>,
 }
 
@@ -25,8 +24,7 @@ impl NapcatAdapter {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
         (
             NapcatAdapter {
-                event_sender: OnceCell::new(),
-                api_sender: OnceCell::new(),
+                transport: OnceCell::new(),
                 handler: tx,
             },
             rx,
@@ -52,17 +50,12 @@ impl BotClient for NapcatAdapter {
         debug!(action = %action, "正在调用 API");
         trace!(api_send = ?api_send, "发送的 API 请求详情");
 
-        if let Some(sender) = self.api_sender.get() {
-            if let Err(e) = sender.send(msg) {
-                error!(error = ?e, "发送 API 消息失败");
-            } else {
-                trace!(action = %action, "API 消息已成功发送到 WebSocket 线程");
-            }
-        } else {
-            error!("API 消息发送通道未初始化");
-        }
-
-        Ok(api::ApiResponsePending::new(echo))
+        let transport = self
+            .transport
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("NapCat is not initialized"))?;
+        let pending = transport.send_api(echo, msg)?;
+        Ok(api::ApiResponsePending::from_pending(pending))
     }
 }
 
@@ -73,13 +66,10 @@ struct EchoOnly {
 
 #[async_trait]
 impl BotHandler for NapcatAdapter {
-    async fn init(
-        &self,
-        event: mpsc::UnboundedSender<String>,
-        api: mpsc::UnboundedSender<String>,
-    ) -> Result<()> {
-        self.event_sender.set(event)?;
-        self.api_sender.set(api)?;
+    async fn init(&self, transport: Transport) -> Result<()> {
+        self.transport
+            .set(transport)
+            .map_err(|_| anyhow::anyhow!("NapCat already initialized"))?;
 
         info!("Napcat 适配器初始化成功");
 
@@ -132,5 +122,20 @@ impl BotHandler for NapcatAdapter {
 
     async fn on_disconnect(&self) {
         info!("已断开与服务器的连接");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::message::api::GetGroupList;
+
+    #[tokio::test]
+    async fn offline_api_fails_before_and_after_initialization() {
+        let (adapter, _events) = NapcatAdapter::new();
+        let params = GetGroupList::new(false);
+        assert!(adapter.call_api(&params, Echo::new()).await.is_err());
+        adapter.init(Transport::default()).await.unwrap();
+        assert!(adapter.call_api(&params, Echo::new()).await.is_err());
     }
 }

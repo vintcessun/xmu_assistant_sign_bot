@@ -13,7 +13,14 @@ NapCat 4.18.9 的 `get_status` 使用内存中的 `selfInfo.online`，`good` 写
 - 不启动 stopped/failed/activating 服务；恢复前重新核对 PID 和 invocation，并用 `try-restart` 缩小人工停服竞态。
 - 配置、权限、命令故障视为检查失败，不重启 QQ。无消息本身不触发恢复。
 - **覆盖边界：** 在线标记仍为 true、HTTP 和原生调用均正常且 X 资源不紧张的纯 QQ 接收回调假死，仍可能逃过检查。原生接口正常返回也不是端到端收发消息证明。本措施是有界恢复和资源耗尽预防，不等于已修好 QQ/NapCat 内部 bug。`healthy` 仅代表上述检查通过。
-- `KillMode=control-group` 的现有 NapCat unit 会连同 QQ 和 Xvfb 一起清理。Rust bot 的 WebSocket 断开后由其已有 systemd 自动恢复。
+- `KillMode=control-group` 的现有 NapCat unit 会连同 QQ 和 Xvfb 一起清理。Rust bot 的 WebSocket 断开后在进程内重连，不重启签到后台任务；systemd 仍负责真正的 bot 进程退出。
+
+## bot 重连与离线请求
+
+- `/event` 与 `/api` 作为同一连接代际：任一断开即关闭旧代际、失败唤醒未完成的 QQ 请求，再重建两个连接，不退出 bot。
+- 连接尝试有超时，失败指数退避（生产默认从 10 秒起，最多 60 秒）。即使启动时 NapCat 不在线，bot 的 Web、签到和课表任务也只初始化一次并继续运行。
+- 离线时 QQ API 快速返回错误；在线发送队列有容量限制。旧连接队列不跨代际重放，不自动重试可能已经成功的发消息等请求，避免重复副作用。
+- 这不是消息可靠投递：离线时签到结果可能已提交学校，但 QQ 通知失败；当前不会在恢复后补发通知。API 入队即提交发送意图，丢弃 pending/取消等待只取消响应等待，不承诺撤销发送；不要据此自动重试有副作用的操作。每次提交或重试必须使用新的 `Echo::new()`，不能重用旧请求的关联 ID。
 
 ## 安装（在目标服务器执行；无需重启当前 QQ/bot）
 

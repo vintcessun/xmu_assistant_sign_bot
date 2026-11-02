@@ -55,17 +55,17 @@ async fn main() -> Result<()> {
     spawn_memory_reclaimer();
 
     let napcat_config = config::get_napcat_config();
-    info!(napcat_host = ?napcat_config.host, napcat_port = ?napcat_config.port, "尝试初始化 ABI 并连接到 Napcat 服务...");
+    info!(napcat_host = ?napcat_config.host, napcat_port = ?napcat_config.port, "初始化 ABI 与 Napcat 后台重连管理...");
 
     let mut router = abi::run(napcat_config)
         .await
-        .context("初始化 ABI 并连接到 Napcat 失败")?;
+        .context("初始化 ABI 与 Napcat 重连管理失败")?;
 
     let client = router.get_client();
 
     client_init(client);
 
-    // 连接建立后立即触发后台定时任务（定时签到 + 选课索引），不再等收到消息才懒触发。
+    // ABI 初始化后仅启动一次后台任务；QQ 暂时离线或重连不影响签到与选课索引。
     logic::rollcall::spawn_background_tasks();
 
     // 校历：立刻从教务处抓一次，之后每天刷一次。抓不到就用代码里手抄的那份。
@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
     // 版本号变了就把更新日志推给各个群（干跑期间只发调试群）。
     logic::notify::spawn_version_broadcast();
 
-    info!("Napcat ABI 初始化成功，等待消息...");
+    info!("Napcat ABI 初始化成功，连接由后台维护，等待消息...");
 
     web::start().await.context("启动 Web 服务失败")?;
     info!("Web 服务启动成功");

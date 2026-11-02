@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::{mem, sync::Arc};
-use tokio::{runtime::Runtime, sync::mpsc, task};
+use tokio::{runtime::Runtime, task};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use xmu_assistant_bot::abi::echo::Echo;
 use xmu_assistant_bot::abi::logic_import::Message;
@@ -16,7 +16,7 @@ use xmu_assistant_bot::abi::message::{
 };
 use xmu_assistant_bot::abi::network::BotClient;
 use xmu_assistant_bot::abi::router::context::Context;
-use xmu_assistant_bot::abi::websocket::BotHandler;
+use xmu_assistant_bot::abi::websocket::{BotHandler, Transport};
 use xmu_assistant_bot::logic::dispatch_all_handlers;
 
 // 2. Mock 客户端 (T)
@@ -46,11 +46,7 @@ impl BotHandler for MockClient {
     async fn on_disconnect(&self) {
         // do nothing
     }
-    async fn init(
-        &self,
-        _event: mpsc::UnboundedSender<String>,
-        _api: mpsc::UnboundedSender<String>,
-    ) -> Result<()> {
+    async fn init(&self, _transport: Transport) -> Result<()> {
         Ok(())
     }
     async fn handle_api(&self, _message: Utf8Bytes) {

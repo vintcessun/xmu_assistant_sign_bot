@@ -9,13 +9,26 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
-use tracing::{debug, error, trace, warn};
+use tracing::{trace, warn};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 static TIMEOUT: Duration = Duration::from_secs(600);
 
-static RESPONSE_REGISTRY: LazyLock<DashMap<u64, oneshot::Sender<Utf8Bytes>, RandomState>> =
+static RESPONSE_REGISTRY: LazyLock<DashMap<u64, Registration, RandomState>> =
     LazyLock::new(|| DashMap::with_hasher(RandomState::default()));
+
+struct Registration {
+    generation: u64,
+    token: u64,
+    sender: oneshot::Sender<Utf8Bytes>,
+}
+static REGISTRATION: AtomicU64 = AtomicU64::new(1);
+
+/// Dropping the senders wakes outstanding waiters immediately. Called while the
+/// transport lock prevents any further registration for this generation.
+pub fn fail_generation(generation: u64) {
+    RESPONSE_REGISTRY.retain(|_, entry| entry.generation != generation);
+}
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct Echo(u64);
@@ -74,7 +87,7 @@ pub fn echo_send_result(echo: &str, response: Utf8Bytes) {
     match echo.parse::<u64>() {
         Ok(echo_id) => {
             if let Some(entry) = RESPONSE_REGISTRY.remove(&echo_id) {
-                let sender = entry.1;
+                let sender = entry.1.sender;
                 if let Err(_response) = sender.send(response) {
                     warn!(echo_id = ?echo_id, "无法发送 Echo 响应，接收端可能已关闭或超时");
                 } else {
@@ -92,37 +105,52 @@ pub fn echo_send_result(echo: &str, response: Utf8Bytes) {
 
 pub struct EchoPending {
     pub echo: Echo,
+    token: u64,
     receiver: oneshot::Receiver<Utf8Bytes>,
 }
 
 impl EchoPending {
     pub fn new(echo: Echo) -> Self {
-        let (tx, rx) = oneshot::channel();
-        RESPONSE_REGISTRY.insert(echo.0, tx);
-        trace!(echo = ?echo, "注册新的 Echo 待处理请求");
-        Self { echo, receiver: rx }
+        Self::in_generation(echo, 0).expect("duplicate outstanding echo")
     }
 
-    pub async fn wait(self) -> Result<Utf8Bytes> {
-        let ret = match time::timeout(TIMEOUT, self.receiver).await {
-            Ok(Ok(response)) => {
-                debug!(echo = ?self.echo, "成功接收到 Echo 响应");
-                Ok(response)
+    pub fn in_generation(echo: Echo, generation: u64) -> Result<Self> {
+        let (tx, rx) = oneshot::channel();
+        let token = REGISTRATION.fetch_add(1, Ordering::Relaxed);
+        match RESPONSE_REGISTRY.entry(echo.0) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(anyhow::anyhow!("duplicate outstanding echo"));
             }
-            Ok(Err(e)) => {
-                error!(echo = ?self.echo, error = ?e, "收到的 Echo 响应通道已关闭");
-                Err(anyhow::anyhow!("收到的响应通道已关闭"))
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(Registration {
+                    generation,
+                    token,
+                    sender: tx,
+                });
             }
-            Err(e) => {
-                error!(echo = ?self.echo, error = ?e, "等待 Echo 响应超时");
-                Err(anyhow::anyhow!("等待 Echo 响应超时"))
-            }
-        };
+        }
+        Ok(Self {
+            echo,
+            token,
+            receiver: rx,
+        })
+    }
 
-        // 确保 RESPONSE_REGISTRY 被清理，修复可能的内存泄漏。
-        RESPONSE_REGISTRY.remove(&self.echo.0);
-        debug!(echo = ?self.echo, "清理 Echo 注册信息");
+    pub async fn wait(mut self) -> Result<Utf8Bytes> {
+        match time::timeout(TIMEOUT, &mut self.receiver).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => Err(anyhow::anyhow!(
+                "NapCat response channel closed (disconnected)"
+            )),
+            Err(_) => Err(anyhow::anyhow!("等待 Echo 响应超时")),
+        }
+    }
+}
 
-        ret
+impl Drop for EchoPending {
+    fn drop(&mut self) {
+        // Also runs on unsent requests and cancelled wait futures. Never remove
+        // a newer registration that happens to reuse the same echo.
+        RESPONSE_REGISTRY.remove_if(&self.echo.0, |_, entry| entry.token == self.token);
     }
 }

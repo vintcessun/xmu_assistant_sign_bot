@@ -39,6 +39,13 @@ impl<R: ApiResponseTrait + for<'de> Deserialize<'de>> ApiResponsePending<R> {
         }
     }
 
+    pub fn from_pending(echo: EchoPending) -> Self {
+        Self {
+            echo,
+            _marker: PhantomData,
+        }
+    }
+
     pub async fn wait_echo(self) -> Result<R> {
         let echo = self.echo.echo;
         let response_bytes = self.echo.wait().await.map_err(|e| {

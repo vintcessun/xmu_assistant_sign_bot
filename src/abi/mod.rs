@@ -21,9 +21,9 @@ pub async fn run(config: ServerConfig) -> Result<NapcatRouter<NapcatAdapter>> {
     let (adapter, subscribe) = network::NapcatAdapter::new();
     debug!(config = ?config, "正在创建 Bot WebSocket 客户端");
     let mut client = websocket::BotWebsocketClient::new(config, adapter);
-    debug!("尝试连接到 Napcat WebSocket 服务...");
+    debug!("启动 Napcat WebSocket 后台重连管理...");
     client.connect().await?;
-    debug!("Napcat WebSocket 连接成功");
+    debug!("Napcat WebSocket 后台重连管理已启动");
     let router = NapcatRouter::new(subscribe, client);
     Ok(router)
 }
