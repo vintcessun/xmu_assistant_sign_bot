@@ -13,7 +13,7 @@ pub use file::File;
 pub use file::FileBackend;
 pub use file::FileStorage;
 pub use hot::HotTable;
-pub use temp::TempFile;
+pub use temp::{TempFile, initialize_temp_cleanup};
 pub use vector::{HasEmbedding, VectorSearchEngine};
 
 const BINCODE_CONFIG: bincode::config::Configuration<

@@ -51,6 +51,9 @@ async fn main() -> Result<()> {
     //let _guard = logger::init_logger_with_file(LOG_PATH, LevelFilter::INFO);
     logger::init_logger_without_file(LevelFilter::INFO);
 
+    // 启动临时文件回收，不再等待第一次下载才清理上次遗留文件。
+    api::storage::initialize_temp_cleanup();
+
     // 启动周期性内存回收任务。
     spawn_memory_reclaimer();
 
