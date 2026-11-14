@@ -102,6 +102,34 @@ def count_x_clients(text, pids):
     return sum(1 for line in text.splitlines() if "ESTAB" in line and any(p.search(line) for p in patterns))
 
 
+def x_client_owners(text, pids):
+    """Map Xvfb server peers to owning processes, without logging argv/secrets."""
+    rows = []
+    for line in text.splitlines():
+        fields = line.split()
+        if "ESTAB" not in fields:
+            continue
+        index = fields.index("ESTAB")
+        if len(fields) <= index + 6:
+            continue
+        rows.append((fields[index + 4], fields[index + 6], line))
+    patterns = [re.compile(r'"Xvfb",pid=' + str(pid) + r',') for pid in pids]
+    peers = {peer for _, peer, line in rows if any(p.search(line) for p in patterns)}
+    counts = {}
+    for inode, _, line in rows:
+        if inode not in peers:
+            continue
+        # A socket can be inherited by several processes. Keep the owner list
+        # as one label rather than double-counting that client connection.
+        owners = sorted(set(re.findall(r'"([^"\\n]+)",pid=(\d+),', line)))
+        label = ",".join(name + ":" + pid for name, pid in owners) or "unknown"
+        counts[label] = counts.get(label, 0) + 1
+    missing = len(peers) - sum(counts.values())
+    if missing > 0:
+        counts["unresolved"] = missing
+    return counts
+
+
 def observe():
     raw = run(["systemctl", "show", SERVICE, "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "ControlGroup", "-p", "ActiveEnterTimestampMonotonic", "-p", "InvocationID"])
     fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
@@ -118,7 +146,9 @@ def observe():
         obs["problem"] = obs["problem"] or "xvfb-missing"
         obs["x_clients"] = 0
     else:
-        obs["x_clients"] = count_x_clients(run(["ss", "-xnp"]), pids)
+        sockets = run(["ss", "-xnp"])
+        obs["x_clients"] = count_x_clients(sockets, pids)
+        obs["x_client_owners"] = x_client_owners(sockets, pids)
     if not obs["invocation"]:
         raise RuntimeError("service-invocation-unavailable")
     recent = run(["journalctl", "-u", SERVICE, "_SYSTEMD_INVOCATION_ID=" + obs["invocation"], "--since", "120 seconds ago", "-n", "2000", "--no-pager", "-o", "cat"])

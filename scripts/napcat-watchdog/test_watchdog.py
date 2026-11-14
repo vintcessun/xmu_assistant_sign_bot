@@ -12,6 +12,33 @@ class WatchdogTests(unittest.TestCase):
     def obs(self, **changes):
         return {**dict(active=True, pid="123", age=500, problem=None), **changes}
 
+    def test_bot_unit_does_not_propagate_qq_shutdown(self):
+        unit = Path(__file__).with_name("xmu-assistant-bot.service").read_text()
+        directives = [line.strip() for line in unit.splitlines() if not line.lstrip().startswith("#")]
+        self.assertIn("Wants=napcat-qq.service", directives)
+        self.assertIn("After=napcat-qq.service", directives)
+        for line in directives:
+            if line.startswith(("Requires=", "BindsTo=", "PartOf=")):
+                self.assertNotIn("napcat-qq.service", line)
+
+    def test_x_owners_follow_only_target_server_peer_inodes(self):
+        text = '\n'.join([
+            'u_str ESTAB 0 0 @/tmp/.X11-unix/X99 100 * 200 users:(("Xvfb",pid=10,fd=3))',
+            'u_str ESTAB 0 0 * 200 * 100 users:(("qq",pid=20,fd=4))',
+            'u_str ESTAB 0 0 @/tmp/.X11-unix/X99 101 * 201 users:(("Xvfb",pid=10,fd=5))',
+            'u_str ESTAB 0 0 @/tmp/.X11-unix/X88 102 * 202 users:(("Xvfb",pid=99,fd=6))',
+            'u_str ESTAB 0 0 * 202 * 102 users:(("other",pid=88,fd=7))',
+        ])
+        self.assertEqual(w.x_client_owners(text, [10]), {"qq:20": 1, "unresolved": 1})
+        self.assertEqual(w.x_client_owners(text, []), {})
+
+    def test_x_owners_count_inherited_socket_once(self):
+        text = '\n'.join([
+            'u_str ESTAB 0 0 @/tmp/.X11-unix/X99 100 * 200 users:(("Xvfb",pid=10,fd=3))',
+            'u_str ESTAB 0 0 * 200 * 100 users:(("qq",pid=21,fd=4),("qq",pid=20,fd=4))',
+        ])
+        self.assertEqual(w.x_client_owners(text, [10]), {"qq:20,qq:21": 1})
+
     def test_no_messages_is_not_a_failure(self):
         state, action = w.decide({}, self.obs(), 5000)
         self.assertEqual(action, "healthy")

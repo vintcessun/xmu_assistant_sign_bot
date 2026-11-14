@@ -13,7 +13,15 @@ NapCat 4.18.9 的 `get_status` 使用内存中的 `selfInfo.online`，`good` 写
 - 不启动 stopped/failed/activating 服务；恢复前重新核对 PID 和 invocation，并用 `try-restart` 缩小人工停服竞态。
 - 配置、权限、命令故障视为检查失败，不重启 QQ。无消息本身不触发恢复。
 - **覆盖边界：** 在线标记仍为 true、HTTP 和原生调用均正常且 X 资源不紧张的纯 QQ 接收回调假死，仍可能逃过检查。原生接口正常返回也不是端到端收发消息证明。本措施是有界恢复和资源耗尽预防，不等于已修好 QQ/NapCat 内部 bug。`healthy` 仅代表上述检查通过。
-- `KillMode=control-group` 的现有 NapCat unit 会连同 QQ 和 Xvfb 一起清理。Rust bot 的 WebSocket 断开后在进程内重连，不重启签到后台任务；systemd 仍负责真正的 bot 进程退出。
+- `KillMode=control-group` 的现有 NapCat unit 会连同 QQ 和 Xvfb 一起清理。Rust bot 的 WebSocket 断开后在进程内重连，不重启签到后台任务；systemd 仍负责真正的 bot 进程退出。**前提是 bot unit 不含指向 NapCat 的 `PartOf` / `Requires` / `BindsTo`；否则 systemd 会先停止 bot，代码重连无法阻止。** 随附 `xmu-assistant-bot.service` 为当前部署的参考模板，使用 `Wants` + `After`；修改现有 unit 时保留本机路径、环境等定制配置。
+- 每轮记录 `x_client_owners`：通过 Xvfb 服务端 socket 的 peer inode 匹配客户端进程名/PID，不记录进程参数、凭据或消息内容。归属观察不改变恢复条件；进程退出、权限或采样竞态可能使部分连接标为 `unresolved`。
+
+## 2026-11-14 线上修正与验证
+
+- 移除实际 bot unit 的 `Requires=napcat-qq.service`、`PartOf=napcat-qq.service`，保留启动排序并改为 `Wants`，删除无效的 `Documentation=none`，`daemon-reload` 即生效，无须重启 bot。
+- 当时 X 连接为 220，其中 214 归属 QQ 的 `node.mojom.NodeService` 子进程，另 6 为 QQ 主进程/zygote；这是连接持有者证据，不等于确定内部泄漏调用。连续 10 次只读原生探测后连接数仍为 220，不能据此排除长时或条件触发效应。
+- 保存重启前 socket/进程身份现场后，21:20:37 受控重启 NapCat；21:20:47 同一个 bot 进程连接 `generation=2`。PID `2643141`、InvocationID 与 11-13 02:56:39 的启动时间不变，之后持续接收群消息、执行 `TimeSignTask`；X 连接回落到 7～8。
+- X 连接持续累积的 QQ 原生内部根因尚未修复，不通过强制关闭他人 fd、提高上限或盲改 QQ 二进制伪装解决；继续保留有界恢复与现场记录。
 
 ## bot 重连与离线请求
 
