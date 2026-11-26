@@ -5,6 +5,7 @@ mod auto_sign_request;
 mod course_index;
 mod data;
 mod jpush_watch;
+mod num_sign;
 // 三点推算已停用：学校接口超出范围不再给距离，算不出位置。代码留着备查。
 // mod location_utils;
 mod push_sign;
@@ -23,6 +24,7 @@ mod watch;
 
 pub use api::SignApiHandler;
 pub use auto_sign::AutoSignHandler;
+pub use num_sign::NumSignHandler;
 pub use push_sign::PushSignHandler;
 pub use qr_sign::QrSignHandler;
 pub use radar_sign::RadarSignHandler;
