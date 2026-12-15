@@ -24,3 +24,7 @@ pub static JPUSH_CREDENTIALS: LazyLock<HotTable<i64, JPushCredentials>> =
 
 pub static SIGN_LOCATION_DATA: LazyLock<HotTable<i64, LocationStore>> =
     LazyLock::new(|| HotTable::new("logic_command_sign_location"));
+
+/// 用户是否开启 LNT 课程通知推送（/notice on|off），qq -> enabled。
+pub static LNT_NOTICE_DATA: LazyLock<HotTable<i64, bool>> =
+    LazyLock::new(|| HotTable::new("logic_command_lnt_notice_v1"));

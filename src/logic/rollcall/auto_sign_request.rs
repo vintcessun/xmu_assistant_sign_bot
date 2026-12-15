@@ -183,27 +183,28 @@ impl AutoSignRequest {
     }
 }
 
-static AUTO_SIGN_CACHE: LazyLock<DashMap<(i64, i64), Arc<AutoSignRequest>>> =
-    LazyLock::new(DashMap::new);
+static DEVICE_ID_CACHE: LazyLock<DashMap<(i64, i64), String>> = LazyLock::new(DashMap::new);
+
+fn device_id_for(qq: i64, course_id: i64) -> String {
+    DEVICE_ID_CACHE
+        .entry((qq, course_id))
+        .or_insert_with(generate_uuid)
+        .value()
+        .clone()
+}
 
 impl AutoSignRequest {
     pub async fn get(course_id: i64, qq: i64, client: SessionClient) -> Result<Arc<Self>> {
-        if let Some(entry) = AUTO_SIGN_CACHE.get(&(qq, course_id)) {
-            Ok(entry.value().clone())
-        } else {
-            let session = LOGIN_DATA.get(&qq).ok_or(anyhow!("请先登录"))?;
-            let ua = client.get_ua();
-            let ret = Arc::new(Self {
-                device_id: generate_uuid(),
-                session: session.lnt.clone(),
-                client,
-                course_id,
-                qq,
-                ua,
-            });
-            AUTO_SIGN_CACHE.insert((qq, course_id), ret.clone());
-            Ok(ret)
-        }
+        let session = LOGIN_DATA.get(&qq).ok_or(anyhow!("请先登录"))?;
+        let ua = client.get_ua();
+        Ok(Arc::new(Self {
+            device_id: device_id_for(qq, course_id),
+            session: session.lnt.clone(),
+            client,
+            course_id,
+            qq,
+            ua,
+        }))
     }
 }
 
@@ -678,4 +679,20 @@ fn timetable_entry<'a>(
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|x| x.1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_id_remains_stable_per_user_and_course() {
+        let id1 = device_id_for(993839198, 111797);
+        let id2 = device_id_for(993839198, 111797);
+        let other_course = device_id_for(993839198, 112826);
+        let other_user = device_id_for(100000001, 111797);
+        assert_eq!(id1, id2);
+        assert_ne!(id1, other_course);
+        assert_ne!(id1, other_user);
+    }
 }

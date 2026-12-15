@@ -23,6 +23,7 @@ use dashmap::DashMap;
 use serde_json::Value;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -35,8 +36,18 @@ const BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
 /// 连接撑过这么久才算稳定，退避时间归零。
 const STABLE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// 新开 watcher 首次上线时的离线积压排空窗口：JPush 会把设备离线数小时期间积压的旧推送
+/// 在登录后 0~300ms 内一次性补发，跳过这段旧积压避免刚开 `/notice on` 就把历史旧通知刷进群；
+/// 后续断线重连（watcher 仍在运行）不跳过，以免漏掉重连瞬间的真实新通知。
+const INITIAL_BACKLOG_DRAIN: Duration = Duration::from_secs(3);
 
 static WATCHERS: LazyLock<DashMap<i64, JoinHandle<()>>> = LazyLock::new(DashMap::new);
+static RESYNC_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// 通知开关或选课索引变更后立刻触发一次连接同步，不必等下一轮 60s 周期。
+pub fn request_resync() {
+    RESYNC_NOTIFY.notify_one();
+}
 
 /// 每门课这条连接订阅成功的时刻，连接一断就移除。
 /// 对照时据此判断「签到发起那一刻推送通道在不在线」，分清真漏推和来不及订阅。
@@ -186,7 +197,10 @@ pub fn spawn_jpush_watch() {
     tokio::spawn(async {
         loop {
             sync_watchers().await;
-            tokio::time::sleep(RESYNC_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RESYNC_INTERVAL) => {}
+                _ = RESYNC_NOTIFY.notified() => {}
+            }
         }
     });
 }
@@ -201,6 +215,7 @@ async fn sync_watchers() {
         .flat_map(class_codes_in_session_now)
         .filter_map(|code| index.id_of_class_code(&code))
         .collect();
+    wanted.extend(super::lnt_notice::notice_wanted_courses(&index));
     wanted.sort_unstable();
     wanted.dedup();
 
@@ -236,9 +251,10 @@ async fn sync_watchers() {
 
 async fn watch_course(course_id: i64) {
     let mut backoff = BACKOFF_MIN;
+    let mut first_connect = true;
     loop {
         let began = Instant::now();
-        if let Err(e) = run_once(course_id).await {
+        if let Err(e) = run_once(course_id, &mut first_connect).await {
             if e.downcast_ref::<LoginRejected>().is_some() {
                 // 存下来的设备凭证失效了，清掉，下一轮重新注册。
                 let _ = JPUSH_CREDENTIALS.remove(&course_id);
@@ -253,7 +269,7 @@ async fn watch_course(course_id: i64) {
     }
 }
 
-async fn run_once(course_id: i64) -> anyhow::Result<()> {
+async fn run_once(course_id: i64, first_connect: &mut bool) -> anyhow::Result<()> {
     let mut creds = JPUSH_CREDENTIALS
         .get(&course_id)
         .map(|c| (*c).clone())
@@ -274,19 +290,26 @@ async fn run_once(course_id: i64) -> anyhow::Result<()> {
         registered,
         "JPush 已连上并订阅课程"
     );
+    let notice_ready_at = if *first_connect {
+        *first_connect = false;
+        Some(Instant::now() + INITIAL_BACKLOG_DRAIN)
+    } else {
+        None
+    };
     SUBSCRIBED.insert(course_id, Utc::now());
     let _online = Subscribed(course_id);
     for push in early {
-        log_push(course_id, &push);
+        log_push(course_id, &push, notice_ready_at.is_none());
     }
 
     loop {
         let push = conn.next_push().await?;
-        log_push(course_id, &push);
+        let allow_notice = notice_ready_at.is_none_or(|t| Instant::now() >= t);
+        log_push(course_id, &push, allow_notice);
     }
 }
 
-fn log_push(course_id: i64, push: &Push) {
+fn log_push(course_id: i64, push: &Push, allow_notice: bool) {
     let json = push_json(&push.content);
     let title = json
         .as_ref()
@@ -314,6 +337,12 @@ fn log_push(course_id: i64, push: &Push) {
     // 同一场签到只触发一次；二维码签到没法自动完成，不加速。
     if let Some(r) = rollcall.filter(|r| first && r.kind != PushKind::Qrcode) {
         super::time_sign::on_rollcall_push(r.course_id.unwrap_or(course_id), r.rollcall_id, r.kind);
+    }
+
+    if allow_notice
+        && let Some(v) = json.as_ref()
+    {
+        super::lnt_notice::dispatch_jpush_notice(course_id, v);
     }
 }
 

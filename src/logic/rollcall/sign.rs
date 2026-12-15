@@ -73,7 +73,13 @@ pub async fn sign_request_inner(client: &SessionClient) -> Result<Vec<SignRespon
                 .self_registration(),
             );
         } else if is_number {
-            let number_code = SignData::number(client, course_id, activity_id).await?;
+            let number_code = match SignData::number(client, course_id, activity_id).await {
+                Ok(code) => Some(code),
+                Err(error) => {
+                    tracing::debug!(course_id, activity_id, %error, "查询签到时无法获取数字签到码");
+                    None
+                }
+            };
 
             ret.push(
                 SignResponse::create(

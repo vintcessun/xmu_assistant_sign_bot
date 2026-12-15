@@ -108,6 +108,7 @@ pub async fn remove_sign_time(qq: i64) -> Result<()> {
     TIMETABLE_GROUP.remove(&qq)?;
     TIME_SIGN_TASK.force_update().await?;
     DATA.remove(&qq)?;
+    super::jpush_watch::request_resync();
     Ok(())
 }
 

@@ -44,6 +44,8 @@ pub struct CourseIndexInner {
     /// `course_code(＝教务 BJDM) -> course_id`。课表条目靠它精确落到某个教学班，
     /// 只装当前学期的课，免得旧学期的同名班把它顶掉。
     by_code: DashMap<Arc<str>, i64, RandomState>,
+    /// `course_id -> 课程名`，供通知推送在正文未带课名（如随堂测试题目推送）时补上课程名。
+    by_name: DashMap<i64, Arc<str>, RandomState>,
 }
 
 impl Default for CourseIndexInner {
@@ -58,6 +60,7 @@ impl CourseIndexInner {
             by_course: DashMap::with_hasher(RandomState::default()),
             by_qq: DashMap::with_hasher(RandomState::default()),
             by_code: DashMap::with_hasher(RandomState::default()),
+            by_name: DashMap::with_hasher(RandomState::default()),
         }
     }
 
@@ -112,6 +115,18 @@ impl CourseIndexInner {
     /// 教务班级代码 -> lnt course_id。
     pub fn id_of_class_code(&self, code: &str) -> Option<i64> {
         self.by_code.get(code).map(|v| *v.value())
+    }
+
+    /// lnt course_id -> 课程名称。
+    pub fn course_name(&self, course_id: i64) -> Option<Arc<str>> {
+        self.by_name.get(&course_id).map(|v| v.value().clone())
+    }
+
+    /// 记录课程名称（忽略空串）。
+    pub fn set_course_name(&self, course_id: i64, name: Arc<str>) {
+        if !name.trim().is_empty() {
+            self.by_name.insert(course_id, name);
+        }
     }
 
     /// 覆盖写入某用户的选课：先按反查表精确摘掉旧课，再写入新课。
@@ -291,6 +306,9 @@ impl TimeTask for CourseIndexTask {
 
         let index = CourseIndexInner::new();
         for (qq, courses) in fetched {
+            for c in &courses {
+                index.set_course_name(c.id, Arc::from(c.name.as_str()));
+            }
             index.set_user(qq, courses.into_iter().map(coded).collect());
         }
         // 拉失败的人（多半是存着的会话过期了）沿用上一轮的选课，而不是从索引里消失：
@@ -302,6 +320,13 @@ impl TimeTask for CourseIndexTask {
                     continue;
                 }
                 if let Some(old) = prev.coded_courses_of(qq) {
+                    for (id, _) in &old {
+                        if index.course_name(*id).is_none()
+                            && let Some(name) = prev.course_name(*id)
+                        {
+                            index.set_course_name(*id, name);
+                        }
+                    }
                     index.set_user(qq, old);
                     kept += 1;
                 }
@@ -330,6 +355,7 @@ impl TimeTask for CourseIndexTask {
             semester_start = %crate::api::xmu_service::time::semester_start(),
             "选课索引刷新完成（只保留当前学期）"
         );
+        super::jpush_watch::request_resync();
         Ok(Arc::new(index))
     }
 }
@@ -365,7 +391,11 @@ pub async fn upsert_user(qq: i64, lnt: &str) {
     keep_current_semester(&mut one);
     let courses = one.pop().map(|(_, c)| c).unwrap_or_default();
     let len = courses.len();
+    for c in &courses {
+        index.set_course_name(c.id, Arc::from(c.name.as_str()));
+    }
     index.set_user(qq, courses.into_iter().map(coded).collect());
+    super::jpush_watch::request_resync();
     debug!(qq, courses = len, "已即时更新选课索引");
 }
 
@@ -380,6 +410,7 @@ pub async fn remove_user(qq: i64) {
         return;
     };
     index.remove_user(qq);
+    super::jpush_watch::request_resync();
     debug!(qq, "登出后已从选课索引移除");
 }
 

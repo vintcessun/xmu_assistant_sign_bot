@@ -209,7 +209,7 @@ pub mod sign_response {
 
     #[derive(Serialize, Deserialize, Debug)]
     pub struct NumberSign {
-        pub number_code: Arc<SmolStr>,
+        pub number_code: Option<Arc<SmolStr>>,
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -254,7 +254,7 @@ impl SignResponseBuilder {
         }
     }
 
-    pub fn number(self, number_code: Arc<SmolStr>) -> SignResponse {
+    pub fn number(self, number_code: Option<Arc<SmolStr>>) -> SignResponse {
         SignResponse {
             extra: SignEnumResponse::Number(sign_response::NumberSign { number_code }),
             builder: self,
@@ -328,6 +328,9 @@ impl Display for SignResponse {
                     r#"签到类型: 数字签到
 签到码: {}"#,
                     data.number_code
+                        .as_ref()
+                        .map(|code| code.as_str())
+                        .unwrap_or("无法获取")
                 )
             }
             SignEnumResponse::Qr(_) => writeln!(f, "签到类型: 二维码签到"),
@@ -349,5 +352,33 @@ impl Display for SignResponse {
 签到状态：{status}"#
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_summary_shows_code_or_unavailable_without_losing_metadata() {
+        for (code, expected) in [(None, "无法获取"), (Some("0123"), "0123")] {
+            let response = SignResponse::create(
+                "测试课程".into(),
+                "TEST".into(),
+                42,
+                vec![],
+                3,
+                10,
+                RollcallStatus::Absent,
+            )
+            .number(code.map(|code| Arc::new(SmolStr::new(code))));
+            let text = response.to_string();
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("签到码: {expected}"))
+            );
+            assert!(text.contains("签到ID：42"));
+            assert!(text.contains("签到人数：3/10"));
+        }
     }
 }
