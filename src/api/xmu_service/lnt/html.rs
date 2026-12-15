@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use ego_tree::NodeRef;
 use futures::future::join_all;
-use scraper::{Html, Node};
+use scraper::{ElementRef, Html, Node};
 use serde::{Deserialize, Serialize};
 use tokio::task::block_in_place;
 
@@ -89,9 +89,32 @@ impl HtmlParseResultInner {
     }
 }
 
-fn get_image(url: &str, client: SessionClient) -> FutureFile {
+fn resolve_lnt_image_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with("data:") {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with("//") {
+        Some(format!("https:{trimmed}"))
+    } else if trimmed.starts_with('/') {
+        Some(format!("https://lnt.xmu.edu.cn{trimmed}"))
+    } else {
+        Some(format!("https://lnt.xmu.edu.cn/{trimmed}"))
+    }
+}
+
+fn get_image(url: &str, client: SessionClient) -> Option<FutureFile> {
+    let resolved = resolve_lnt_image_url(url)?;
     let filename = format!("{}", uuid::Uuid::new_v4());
-    download_to_temp_sync(client, url, &filename)
+    Some(download_to_temp_sync(client, &resolved, &filename))
+}
+
+fn element_text(node: NodeRef<'_, Node>) -> String {
+    ElementRef::wrap(node)
+        .map(|el| el.text().collect::<String>())
+        .unwrap_or_default()
 }
 
 fn map_chars(text: &str, map_type: &str) -> String {
@@ -151,7 +174,13 @@ impl HtmlParser {
     pub async fn parse(&self, html_content: &str) -> Result<HtmlParseResult> {
         let html_content = html_content.to_string();
 
-        let task = block_in_place(|| self.parse_inner(&html_content))?;
+        let is_multi_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        let task = if is_multi_thread {
+            block_in_place(|| self.parse_inner(&html_content))?
+        } else {
+            self.parse_inner(&html_content)?
+        };
 
         let files = task.download_tasks;
         let futures = files.into_iter().map(|f| f.future);
@@ -208,8 +237,9 @@ impl HtmlParser {
                 match elem.name() {
                     // --- 图片 ---
                     "img" => {
-                        if let Some(src) = elem.attr("src") {
-                            let local_file = get_image(src, self.client.clone());
+                        if let Some(src) = elem.attr("src")
+                            && let Some(local_file) = get_image(src, self.client.clone())
+                        {
                             ret.image_file(local_file)?;
                         }
                     }
@@ -222,26 +252,18 @@ impl HtmlParser {
                     // --- 代码块 ---
                     "pre" => {
                         let mut code_text = String::new();
-                        // 尝试寻找内部 code 标签
                         let mut found = false;
                         for child in node.children() {
-                            if let Node::Element(child_elem) = child.value() {
-                                //处理代码块
-                                if child_elem.name() == "code" {
-                                    //如果有文本
-                                    if let Some(text) = child.value().as_text() {
-                                        code_text = text.to_string();
-                                        found = true;
-                                        break;
-                                    }
-                                }
+                            if let Node::Element(child_elem) = child.value()
+                                && child_elem.name() == "code"
+                            {
+                                code_text = element_text(child);
+                                found = true;
+                                break;
                             }
                         }
                         if !found {
-                            // 没找到 code 标签，直接取 pre 内文本
-                            if let Some(text) = node.value().as_text() {
-                                code_text = text.to_string();
-                            }
+                            code_text = element_text(node);
                         }
 
                         let fmt_code = format!("```\n{}\n```", code_text);
@@ -250,8 +272,9 @@ impl HtmlParser {
 
                     // --- 上标/下标 ---
                     tag @ ("sup" | "sub") => {
-                        if let Some(raw_text) = node.value().as_text() {
-                            let mapped = map_chars(raw_text, tag);
+                        let raw_text = element_text(node);
+                        if !raw_text.is_empty() {
+                            let mapped = map_chars(&raw_text, tag);
                             ret.text(mapped);
                         }
                     }
@@ -288,8 +311,9 @@ impl HtmlParser {
                     // --- 链接 ---
                     "a" => {
                         let href = elem.attr("href").unwrap_or("");
-                        if let Some(text) = node.value().as_text() {
-                            let text_content = text.trim();
+                        let raw_text = element_text(node);
+                        let text_content = raw_text.trim();
+                        if !text_content.is_empty() || !href.is_empty() {
                             let fmt = format!("{}({})", text_content, href);
                             ret.text(fmt);
                         }
@@ -300,19 +324,14 @@ impl HtmlParser {
                         // 寻找内部 class="circle-number"
                         let mut num = "".to_string();
                         for child in node.children() {
-                            if let Node::Element(c_elem) = child.value() {
-                                //内部查找
-                                if c_elem.name() == "span"
-                                    && c_elem
-                                        .attr("class")
-                                        .is_some_and(|c| c.contains("circle-number"))
-                                {
-                                    //获取数字文本
-                                    if let Some(text) = child.value().as_text() {
-                                        num = text.to_string();
-                                        break;
-                                    }
-                                }
+                            if let Node::Element(c_elem) = child.value()
+                                && c_elem.name() == "span"
+                                && c_elem
+                                    .attr("class")
+                                    .is_some_and(|c| c.contains("circle-number"))
+                            {
+                                num = element_text(child);
+                                break;
                             }
                         }
                         let text = format!("__({})__", num);

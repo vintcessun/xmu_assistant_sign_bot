@@ -40,8 +40,19 @@ pub struct Upload {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Activity {
+    #[serde(default, skip_serializing)]
+    pub id: i64,
     pub title: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub uploads: Vec<Upload>,
+    #[serde(default, skip_serializing, deserialize_with = "crate::abi::utils::null_to_default")]
+    pub r#type: String,
+    #[serde(default, skip_serializing)]
+    pub start_time: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub is_started: bool,
+    #[serde(default, skip_serializing)]
+    pub is_in_progress: bool,
     /// 活动是否已关闭。老师给活动设了截止时间，过期后就关闭，lnt 随即不再发放
     /// 里面文件的下载地址（`/api/uploads/reference/{id}/url` 直接 403），
     /// 但文件本身没被删（每个 upload 的 `deleted` 仍是 false）。

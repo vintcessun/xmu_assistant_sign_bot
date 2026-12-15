@@ -12,91 +12,148 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::xmu_service::lnt::distribute::SubjectType;
 
-/*
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CorrectAnswer {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub answer_option_ids: Vec<i64>,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub subject_id: i64,
-    //pub content: IgnoredAny,
-    //pub point: IgnoredAny,
-    //pub r#type: IgnoredAny,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
+    pub content: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CorrectAnswerData {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub correct_answers: Vec<CorrectAnswer>,
 }
-*/
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SubjectOption {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub content: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub is_answer: bool,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub r#type: SubjectType,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sort: i64,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SubjectCorrectAnswer {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub content: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sort: i64,
-    //pub uuid:i64,
-    //pub alternates:Vec<_>
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Subject {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub answer_explanation: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub description: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub options: Vec<SubjectOption>,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub r#type: SubjectType,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub wrong_explanation: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sort: i64,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sub_subjects: Vec<Subject>,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub correct_answers: Vec<SubjectCorrectAnswer>,
-    //pub answer_number: IgnoredAny,
-    //pub correct_answers: IgnoredAny,
-    //pub data: IgnoredAny,
-    //pub difficulty_level: IgnoredAny,
-    //pub last_updated_at: IgnoredAny,
-    //pub note: IgnoredAny,
-    //pub parent_id: IgnoredAny,
-    //pub point: IgnoredAny,
-    //pub settings: IgnoredAny,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SubjectData {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub subjects: Vec<Subject>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SubmissionResponse {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub subjects_data: SubjectData,
-    //pub auto_mark: IgnoredAny,
-    //pub check_ip_consistency_passed: IgnoredAny,
-    //pub correct_answers_data: IgnoredAny,
-    //pub correct_data:IgnoredAny,
-    //pub exam_type:IgnoredAny,
-    //pub is_makeup:IgnoredAny,
-    //pub is_simulated:IgnoredAny,
-    //pub knowledge_node_data:IgnoredAny,
-    //pub score: IgnoredAny,
-    //pub submission_comment_data: IgnoredAny,
-    //pub submission_data: IgnoredAny,
-    //pub submission_score_data: IgnoredAny,
-    //pub submit_method: IgnoredAny,
-    //pub submit_method_text: IgnoredAny,
+    #[serde(default)]
+    pub correct_answers_data: Option<CorrectAnswerData>,
+}
+
+impl Subject {
+    pub fn has_announced_answer(&self) -> bool {
+        self.options.iter().any(|o| o.is_answer)
+            || self
+                .correct_answers
+                .iter()
+                .any(|a| !a.content.trim().is_empty())
+            || self.sub_subjects.iter().any(Self::has_announced_answer)
+    }
+
+    pub fn apply_correct_answers(&mut self, items: &[CorrectAnswer]) {
+        if let Some(matched) = items.iter().find(|ca| ca.subject_id == self.id && self.id != 0) {
+            if !matched.answer_option_ids.is_empty() {
+                for opt in &mut self.options {
+                    if matched.answer_option_ids.contains(&opt.id) {
+                        opt.is_answer = true;
+                    }
+                }
+            }
+            if self.correct_answers.is_empty() && !matched.content.trim().is_empty() {
+                self.correct_answers.push(SubjectCorrectAnswer {
+                    content: matched.content.clone(),
+                    sort: 0,
+                });
+            }
+        }
+        for sub in &mut self.sub_subjects {
+            sub.apply_correct_answers(items);
+        }
+    }
+
+    pub fn to_distribute_subject(&self) -> crate::api::xmu_service::lnt::distribute::Subject {
+        crate::api::xmu_service::lnt::distribute::Subject {
+            description: self.description.clone(),
+            options: self
+                .options
+                .iter()
+                .map(|o| crate::api::xmu_service::lnt::distribute::SubjectOption {
+                    content: o.content.clone(),
+                    r#type: o.r#type,
+                    id: o.id,
+                    sort: o.sort,
+                })
+                .collect(),
+            point: String::new(),
+            sub_subjects: self
+                .sub_subjects
+                .iter()
+                .map(Self::to_distribute_subject)
+                .collect(),
+            r#type: self.r#type,
+            id: self.id,
+            sort: self.sort,
+        }
+    }
 }
 
 async fn get_problem_message_content_plain(
     subject: &mut Subject,
+    display_index: usize,
     client: SessionClient,
 ) -> Result<HtmlParseResult> {
     let message_type = format!("{}", subject.r#type);
-    let sort = subject.sort + 1;
+    let sort = if subject.sort > 0 {
+        subject.sort + 1
+    } else {
+        (display_index + 1) as i64
+    };
     let mut ret = HtmlParseResult::new();
 
     let prefix = format!("{sort}. ({message_type}) ");
@@ -108,14 +165,22 @@ async fn get_problem_message_content_plain(
 
     ret.text("\n\n");
 
+    let all_zero_opt_sort =
+        subject.options.len() > 1 && subject.options.iter().all(|o| o.sort == 0);
+
     match subject.r#type {
         SubjectType::SingleSelection
         | SubjectType::MultipleSelection
         | SubjectType::TrueOrFalse => {
             let mut ans: String = String::new();
 
-            for option in &subject.options {
-                let option_chr = (b'A' + (option.sort as u8 % 26)) as char;
+            for (opt_idx, option) in subject.options.iter().enumerate() {
+                let opt_pos = if all_zero_opt_sort || option.sort < 0 {
+                    opt_idx as u8
+                } else {
+                    option.sort as u8
+                };
+                let option_chr = (b'A' + (opt_pos % 26)) as char;
                 let option_prefix = format!("{option_chr}. ");
                 ret.text(option_prefix);
 
@@ -130,7 +195,11 @@ async fn get_problem_message_content_plain(
                 }
             }
 
-            ret.text(format!("本题答案: {}", ans));
+            if ans.is_empty() {
+                ret.text("本题答案: 暂未公布");
+            } else {
+                ret.text(format!("本题答案: {}", ans));
+            }
         }
         SubjectType::FillInBlank => {
             subject.correct_answers.sort_by_key(|a| a.sort);
@@ -138,25 +207,31 @@ async fn get_problem_message_content_plain(
                 .correct_answers
                 .iter()
                 .map(|x| x.content.as_str())
+                .filter(|s| !s.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            ret.text(format!("本题答案: {}", answer));
+            if answer.is_empty() {
+                ret.text("本题答案: 暂未公布");
+            } else {
+                ret.text(format!("本题答案: {}", answer));
+            }
         }
         _ => {
-            ret.text(format!("本题({})：此类型答案无法获取", subject.r#type));
+            ret.text(format!("本题({})：此类型答案无法直接提取", subject.r#type));
         }
     }
 
     Ok(ret)
 }
 
-pub fn get_problem_message_content(
+pub fn get_problem_message_content_indexed(
     subject: &mut Subject,
+    display_index: usize,
     client: SessionClient,
 ) -> BoxFuture<'_, Result<HtmlParseResult>> {
     async move {
         if subject.sub_subjects.is_empty() {
-            get_problem_message_content_plain(subject, client).await
+            get_problem_message_content_plain(subject, display_index, client).await
         } else {
             let mut ret = HtmlParseResult::new();
 
@@ -166,12 +241,13 @@ pub fn get_problem_message_content(
                 "------------------\n{message_type} 开始\n------------------"
             ));
 
-            let this_problem = get_problem_message_content_plain(subject, client.clone()).await?;
+            let this_problem =
+                get_problem_message_content_plain(subject, display_index, client.clone()).await?;
             ret.extend(this_problem);
 
-            for sub in &mut subject.sub_subjects {
+            for (sub_idx, sub) in subject.sub_subjects.iter_mut().enumerate() {
                 let sub_problem: HtmlParseResult =
-                    get_problem_message_content(sub, client.clone()).await?;
+                    get_problem_message_content_indexed(sub, sub_idx, client.clone()).await?;
                 ret.extend(sub_problem);
             }
 
@@ -185,12 +261,43 @@ pub fn get_problem_message_content(
     .boxed()
 }
 
+pub fn get_problem_message_content(
+    subject: &mut Subject,
+    client: SessionClient,
+) -> BoxFuture<'_, Result<HtmlParseResult>> {
+    let idx = subject.sort.max(0) as usize;
+    get_problem_message_content_indexed(subject, idx, client)
+}
+
 impl SubmissionResponse {
+    pub fn backfill_correct_answers(&mut self) {
+        if let Some(ref cad) = self.correct_answers_data
+            && !cad.correct_answers.is_empty()
+        {
+            for subject in &mut self.subjects_data.subjects {
+                subject.apply_correct_answers(&cad.correct_answers);
+            }
+        }
+    }
+
+    pub fn has_any_announced_answer(&self) -> bool {
+        self.subjects_data
+            .subjects
+            .iter()
+            .any(Subject::has_announced_answer)
+            || self
+                .correct_answers_data
+                .as_ref()
+                .is_some_and(|c| !c.correct_answers.is_empty())
+    }
+
     pub async fn parse(&mut self, client: SessionClient) -> Result<HtmlParseResult> {
+        self.backfill_correct_answers();
         let mut ret = HtmlParseResult::new();
 
-        for subject in &mut self.subjects_data.subjects {
-            let problem_content = get_problem_message_content(subject, client.clone()).await?;
+        for (idx, subject) in self.subjects_data.subjects.iter_mut().enumerate() {
+            let problem_content =
+                get_problem_message_content_indexed(subject, idx, client.clone()).await?;
             ret.node_message(problem_content);
         }
 

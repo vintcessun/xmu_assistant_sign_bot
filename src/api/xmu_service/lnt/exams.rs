@@ -103,6 +103,23 @@ impl Exams {
             .format("%Y-%m-%d %H:%M:%S")
             .to_string()
     }
+
+    /// 将 LNT 返回的 RFC3339 时间字符串（如 `"2026-12-15T07:10:51Z"`）格式化为北京时间；
+    /// 若无法按 RFC3339 解析且非空，则原样返回。
+    pub fn format_rfc3339_beijing(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            return Some(
+                dt.with_timezone(&*BEIJING_OFFSET)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+            );
+        }
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]

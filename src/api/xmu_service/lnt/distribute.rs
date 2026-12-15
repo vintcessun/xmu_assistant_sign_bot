@@ -12,9 +12,10 @@ use futures::{FutureExt, future::BoxFuture};
 use helper::lnt_get_api;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectType {
+    #[default]
     SingleSelection,   //单选题
     MultipleSelection, //多选题
     TrueOrFalse,       //判断题
@@ -22,8 +23,13 @@ pub enum SubjectType {
     ShortAnswer,       //简答题
     ParagraphDesc,     //段落说明
     Analysis,          //综合题
+    Cloze,             //完形填空
+    Matching,          //配对题
     Media,             //听力题
     Text,              //纯文本
+    Image,             //图片
+    #[serde(other)]
+    Unknown,
 }
 
 impl Display for SubjectType {
@@ -36,55 +42,77 @@ impl Display for SubjectType {
             SubjectType::ShortAnswer => "简答题",
             SubjectType::ParagraphDesc => "段落说明",
             SubjectType::Analysis => "综合题",
+            SubjectType::Cloze => "完形填空",
+            SubjectType::Matching => "配对题",
             SubjectType::Media => "听力题",
             SubjectType::Text => "纯文本",
+            SubjectType::Image => "图片",
+            SubjectType::Unknown => "其他题型",
         };
         write!(f, "{s}")
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+pub(crate) fn deserialize_flexible_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    std::result::Result::Ok(match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    })
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SubjectOption {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub content: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub r#type: SubjectType,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sort: i64,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Subject {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub description: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub options: Vec<SubjectOption>,
+    #[serde(default, deserialize_with = "deserialize_flexible_string")]
     pub point: String,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sub_subjects: Vec<Subject>,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub r#type: SubjectType,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub sort: i64,
-    //pub answer_number: IgnoredAny,
-    //pub data: IgnoredAny,
-    //pub options: Vec<SubjectOption>,
-    //pub point: f64,
-    //pub sub_subjects: Vec<Box<Subject>>,
-    //pub r#type: SubjectType,
-    //pub difficulty_level: IgnoredAny,
-    //pub last_updated_at: IgnoredAny,
-    //pub note: IgnoredAny,
-    //pub parent_id: IgnoredAny,
-    //pub settings: IgnoredAny,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DistributeResponse {
+    #[serde(default, deserialize_with = "crate::abi::utils::null_to_default")]
     pub subjects: Vec<Subject>,
     //pub exam_paper_instance_id: IgnoredAny,
 }
 
 async fn get_problem_message_content_plain(
     subject: &Subject,
+    display_index: usize,
     client: SessionClient,
 ) -> Result<HtmlParseResult> {
     let message_type = format!("{}", subject.r#type);
-    let sort = subject.sort + 1;
+    let sort = if subject.sort > 0 {
+        subject.sort + 1
+    } else {
+        (display_index + 1) as i64
+    };
     let mut ret = HtmlParseResult::new();
 
     let prefix = format!("{sort}. ({message_type}) ");
@@ -96,8 +124,15 @@ async fn get_problem_message_content_plain(
 
     ret.text("\n\n");
 
-    for option in &subject.options {
-        let option_chr = (b'A' + (option.sort as u8 % 26)) as char;
+    let all_zero_opt_sort =
+        subject.options.len() > 1 && subject.options.iter().all(|o| o.sort == 0);
+    for (opt_idx, option) in subject.options.iter().enumerate() {
+        let opt_pos = if all_zero_opt_sort || option.sort < 0 {
+            opt_idx as u8
+        } else {
+            option.sort as u8
+        };
+        let option_chr = (b'A' + (opt_pos % 26)) as char;
         let option_prefix = format!("{option_chr}. ");
         ret.text(option_prefix);
 
@@ -112,11 +147,12 @@ async fn get_problem_message_content_plain(
 
 fn get_problem_message_content(
     subject: &Subject,
+    display_index: usize,
     client: SessionClient,
 ) -> BoxFuture<'_, Result<HtmlParseResult>> {
     async move {
         if subject.sub_subjects.is_empty() {
-            get_problem_message_content_plain(subject, client).await
+            get_problem_message_content_plain(subject, display_index, client).await
         } else {
             let mut ret = HtmlParseResult::new();
 
@@ -126,12 +162,13 @@ fn get_problem_message_content(
                 "------------------\n{message_type} 开始\n------------------"
             ));
 
-            let this_problem = get_problem_message_content_plain(subject, client.clone()).await?;
+            let this_problem =
+                get_problem_message_content_plain(subject, display_index, client.clone()).await?;
             ret.extend(this_problem);
 
-            for sub in &subject.sub_subjects {
+            for (sub_idx, sub) in subject.sub_subjects.iter().enumerate() {
                 let sub_problem: HtmlParseResult =
-                    get_problem_message_content(sub, client.clone()).await?;
+                    get_problem_message_content(sub, sub_idx, client.clone()).await?;
                 ret.extend(sub_problem);
             }
 
@@ -149,8 +186,8 @@ impl DistributeResponse {
     pub async fn parse(&self, client: SessionClient) -> Result<HtmlParseResult> {
         let mut ret = HtmlParseResult::new();
 
-        for subject in &self.subjects {
-            let problem_content = get_problem_message_content(subject, client.clone()).await?;
+        for (idx, subject) in self.subjects.iter().enumerate() {
+            let problem_content = get_problem_message_content(subject, idx, client.clone()).await?;
             ret.node_message(problem_content);
         }
 
