@@ -43,10 +43,10 @@ impl QrCodeDetector {
         }
 
         let detector = WeChatQRCode::new(
-            &detect_prototxt.to_string_lossy(),
-            &detect_caffemodel.to_string_lossy(),
-            &sr_prototxt.to_string_lossy(),
-            &sr_caffemodel.to_string_lossy(),
+            &detect_prototxt,
+            &detect_caffemodel,
+            &sr_prototxt,
+            &sr_caffemodel,
         )
         .map_err(|e| anyhow!("Failed to initialize WeChatQRCode: {}", e))?;
 
@@ -54,8 +54,9 @@ impl QrCodeDetector {
     }
 
     pub fn decode_from_file<P: AsRef<Path>>(&mut self, path: P) -> Result<Vec<String>> {
-        let path_str = path.as_ref().to_string_lossy();
-        let img = imgcodecs::imread(&path_str, imgcodecs::IMREAD_COLOR)
+        let path_ref = path.as_ref();
+        let path_str = path_ref.to_string_lossy();
+        let img = imgcodecs::imread(path_ref, imgcodecs::IMREAD_COLOR)
             .with_context(|| format!("Failed to read image from {}", path_str))?;
 
         self.decode_img(&img, &path_str)

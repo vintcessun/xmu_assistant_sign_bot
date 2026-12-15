@@ -2,7 +2,10 @@ use crate::web::URL;
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dashmap::DashMap;
-use p256::{SecretKey, elliptic_curve::rand_core::OsRng, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    SecretKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::mpsc;
 
@@ -34,9 +37,9 @@ pub struct LoginTaskState {
 
 impl LoginTask {
     pub fn new(qq_id: i64) -> Self {
-        let private_key = SecretKey::random(&mut OsRng);
+        let private_key = SecretKey::generate();
         let public_key =
-            STANDARD.encode(private_key.public_key().to_encoded_point(false).as_bytes());
+            STANDARD.encode(private_key.public_key().to_sec1_point(false).as_bytes());
         let (result_sender, result_receiver) = mpsc::channel(1);
         let shared = Arc::new(LoginTaskState {
             id: uuid::Uuid::new_v4().to_string(),

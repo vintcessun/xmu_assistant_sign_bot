@@ -70,6 +70,7 @@ pub static CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .with_auth_resolver(auth_resolver)
         .with_service_target_resolver(target_resolver)
         .build()
+        .expect("初始化 genai Client 失败")
 });
 
 /// 结构化 LLM 调用：用于必要的 LLM 选择。

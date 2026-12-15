@@ -62,7 +62,7 @@ impl SecureLinkApi {
             session: Session::default(),
             session_path: data_dir.join("session.json"),
             device_id_path: data_dir.join("device_id"),
-            nonce: rand_compat::random::<u32>() | 0x4000_0000,
+            nonce: rand::random::<u32>() | 0x4000_0000,
         })
     }
 

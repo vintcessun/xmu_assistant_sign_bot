@@ -211,10 +211,11 @@ fn decrypt_submission(
     )
     .map_err(|_| "派生会话密钥失败")?;
 
+    let nonce = Nonce::try_from(iv.as_slice()).map_err(|_| "AES-GCM IV 长度必须为 12 字节")?;
     let cipher = Aes256Gcm::new_from_slice(aes_key.as_slice()).map_err(|_| "AES 密钥无效")?;
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&iv),
+            &nonce,
             Payload {
                 msg: &ciphertext,
                 aad: task.id.as_bytes(),

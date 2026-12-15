@@ -6,7 +6,7 @@
 
 use aes::Aes256;
 use anyhow::{Result, anyhow, bail};
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use md5::{Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -73,8 +73,9 @@ pub fn derive_key(seed: u64) -> String {
 
 fn aes_encrypt(key: &str, body: &[u8]) -> Vec<u8> {
     let key = key.as_bytes();
-    cbc::Encryptor::<Aes256>::new(key.into(), key[..16].into())
-        .encrypt_padded_vec_mut::<Pkcs7>(body)
+    cbc::Encryptor::<Aes256>::new_from_slices(key, &key[..16])
+        .expect("jpush AES-256 key/iv length")
+        .encrypt_padded_vec::<Pkcs7>(body)
 }
 
 fn aes_decrypt(key: &str, encrypted: &[u8]) -> Result<Vec<u8>> {
@@ -82,8 +83,9 @@ fn aes_decrypt(key: &str, encrypted: &[u8]) -> Result<Vec<u8>> {
         bail!("jpush: 密文长度 {} 不是 16 的倍数", encrypted.len());
     }
     let key = key.as_bytes();
-    cbc::Decryptor::<Aes256>::new(key.into(), key[..16].into())
-        .decrypt_padded_vec_mut::<Pkcs7>(encrypted)
+    cbc::Decryptor::<Aes256>::new_from_slices(key, &key[..16])
+        .map_err(|e| anyhow!("jpush: 密钥长度无效: {e}"))?
+        .decrypt_padded_vec::<Pkcs7>(encrypted)
         .map_err(|e| anyhow!("jpush: 解密失败: {e}"))
 }
 
